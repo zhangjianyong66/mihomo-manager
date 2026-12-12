@@ -9,6 +9,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/zhangjianyong66/mihomo-manager/internal/core"
 	"github.com/zhangjianyong66/mihomo-manager/internal/domain"
@@ -20,10 +21,13 @@ import (
 	"github.com/zhangjianyong66/mihomo-manager/internal/store"
 )
 
-type capabilityHandler struct{ service *CapabilityService }
+type capabilityHandler struct {
+	service  *CapabilityService
+	lifetime context.Context
+}
 
-func registerCapabilityRoutes(mux *http.ServeMux, service *CapabilityService) {
-	handler := &capabilityHandler{service: service}
+func registerCapabilityRoutes(mux *http.ServeMux, service *CapabilityService, lifetime context.Context) {
+	handler := &capabilityHandler{service: service, lifetime: lifetime}
 	mux.HandleFunc("/v1/core/status", handler.coreStatus)
 	mux.HandleFunc("/v1/mode", handler.mode)
 	mux.HandleFunc("/v1/core/", handler.coreAction)
@@ -33,6 +37,7 @@ func registerCapabilityRoutes(mux *http.ServeMux, service *CapabilityService) {
 	mux.HandleFunc("/v1/groups", handler.groups)
 	mux.HandleFunc("/v1/groups/", handler.group)
 	mux.HandleFunc("/v1/nodes", handler.nodes)
+	mux.HandleFunc("/v1/nodes/test-url", handler.nodeTestURL)
 	mux.HandleFunc("/v1/nodes/test-single", handler.nodeTestSingle)
 	mux.HandleFunc("/v1/nodes/test", handler.nodeTest)
 	mux.HandleFunc("/v1/subscription", handler.subscription)
@@ -42,6 +47,7 @@ func registerCapabilityRoutes(mux *http.ServeMux, service *CapabilityService) {
 	mux.HandleFunc("/v1/routes/diagnose", handler.routeDiagnose)
 	mux.HandleFunc("/v1/connections", handler.connections)
 	mux.HandleFunc("/v1/connections/follow", handler.connectionFollow)
+	mux.HandleFunc(closeAllConnectionsPath, handler.closeAllConnections)
 	mux.HandleFunc("/v1/logs", handler.logs)
 	mux.HandleFunc("/v1/logs/follow", handler.logFollow)
 	mux.HandleFunc("/v1/rulesets/status", handler.rulesetStatus)
@@ -381,6 +387,26 @@ func (h *capabilityHandler) nodes(w http.ResponseWriter, r *http.Request) {
 	writeCapabilityResult(w, "NodeList", value, err)
 }
 
+func (h *capabilityHandler) nodeTestURL(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		value, err := h.service.NodeTestURL(r.Context(), profileQuery(r))
+		writeCapabilityResult(w, "NodeTestURL", value, err)
+	case http.MethodPut:
+		var request struct {
+			ProfileID string `json:"profileId,omitempty"`
+			URL       string `json:"url"`
+		}
+		if err := ipc.DecodeJSON(w, r, &request); err != nil {
+			return
+		}
+		value, err := h.service.SetNodeTestURL(r.Context(), request.ProfileID, request.URL)
+		writeCapabilityResult(w, "NodeTestURL", value, err)
+	default:
+		requireMethod(w, r, http.MethodGet, http.MethodPut)
+	}
+}
+
 func (h *capabilityHandler) nodeTest(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodPost) {
 		return
@@ -390,6 +416,8 @@ func (h *capabilityHandler) nodeTest(w http.ResponseWriter, r *http.Request) {
 		GroupID     string `json:"groupId,omitempty"`
 		Concurrency int    `json:"concurrency"`
 		Limit       int    `json:"limit"`
+		URL         string `json:"url,omitempty"`
+		Metric      string `json:"metric,omitempty"`
 	}
 	if err := ipc.DecodeJSON(w, r, &request); err != nil {
 		return
@@ -398,13 +426,10 @@ func (h *capabilityHandler) nodeTest(w http.ResponseWriter, r *http.Request) {
 		writeCapabilityError(w, errors.New("invalid node test limits"))
 		return
 	}
-	stream, err := h.service.TestNodes(r.Context(), request.ProfileID, request.GroupID, request.Concurrency, request.Limit)
-	if err != nil {
-		writeCapabilityError(w, err)
-		return
-	}
-	w.Header().Set("Content-Type", "application/x-ndjson")
-	writeNodeTestStream(w, r, stream)
+	h.serveNodeTestStream(w, r, func(ctx context.Context) (<-chan mihomo.NodeTestEvent, error) {
+		options := mihomo.NodeTestOptions{URL: request.URL, Metric: request.Metric}
+		return h.service.TestNodes(ctx, request.ProfileID, request.GroupID, request.Concurrency, request.Limit, options)
+	})
 }
 
 func (h *capabilityHandler) nodeTestSingle(w http.ResponseWriter, r *http.Request) {
@@ -415,6 +440,8 @@ func (h *capabilityHandler) nodeTestSingle(w http.ResponseWriter, r *http.Reques
 		ProfileID string `json:"profileId,omitempty"`
 		GroupID   string `json:"groupId,omitempty"`
 		NodeID    string `json:"nodeId"`
+		URL       string `json:"url,omitempty"`
+		Metric    string `json:"metric,omitempty"`
 	}
 	if err := ipc.DecodeJSON(w, r, &request); err != nil {
 		return
@@ -423,50 +450,79 @@ func (h *capabilityHandler) nodeTestSingle(w http.ResponseWriter, r *http.Reques
 		writeCapabilityError(w, errors.New("node id is required"))
 		return
 	}
-	stream, err := h.service.TestNode(r.Context(), request.ProfileID, request.GroupID, request.NodeID)
+	h.serveNodeTestStream(w, r, func(ctx context.Context) (<-chan mihomo.NodeTestEvent, error) {
+		options := mihomo.NodeTestOptions{URL: request.URL, Metric: request.Metric}
+		return h.service.TestNode(ctx, request.ProfileID, request.GroupID, request.NodeID, options)
+	})
+}
+
+func (h *capabilityHandler) serveNodeTestStream(w http.ResponseWriter, r *http.Request, start func(context.Context) (<-chan mihomo.NodeTestEvent, error)) {
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	response := http.NewResponseController(w)
+	interrupted := make(chan struct{})
+	stopInterrupt := context.AfterFunc(h.lifetime, func() {
+		defer close(interrupted)
+		cancel()
+		// Shutdown leaves active sockets open even when the peer stops reading.
+		_ = response.SetWriteDeadline(time.Now())
+	})
+	defer func() {
+		if !stopInterrupt() {
+			<-interrupted
+		}
+	}()
+	if h.lifetime.Err() != nil {
+		return
+	}
+	stream, err := start(ctx)
 	if err != nil {
 		writeCapabilityError(w, err)
 		return
 	}
+	defer func() {
+		cancel()
+		// The producer closes the stream after its workers release the probe.
+		for range stream {
+		}
+	}()
 	w.Header().Set("Content-Type", "application/x-ndjson")
-	writeNodeTestStream(w, r, stream)
+	writeNodeTestStream(ctx, w, response, stream)
 }
 
-func writeNodeTestStream(w http.ResponseWriter, r *http.Request, stream <-chan mihomo.NodeTestEvent) {
+func writeNodeTestStream(ctx context.Context, w http.ResponseWriter, response *http.ResponseController, stream <-chan mihomo.NodeTestEvent) {
 	writer := ipc.NewStreamWriter(w)
 	for event := range stream {
-		if event.Err != nil {
-			_ = writer.Write(r.Context(), ipc.StreamEvent{Kind: "error", Error: capabilityErrorBody(event.Err)})
-			flushResponse(w)
-			return
-		}
-		if event.Finished {
+		var message ipc.StreamEvent
+		switch {
+		case event.Err != nil:
+			message = ipc.StreamEvent{Kind: "error", Error: capabilityErrorBody(event.Err)}
+		case event.Finished:
 			data, _ := json.Marshal(map[string]int{"done": event.Done, "total": event.Total})
-			_ = writer.Write(r.Context(), ipc.StreamEvent{Kind: "done", Data: data})
-			flushResponse(w)
-			return
-		}
-		if event.Result == nil {
-			_ = writer.Write(r.Context(), ipc.StreamEvent{Kind: "error", Error: capabilityErrorBody(errors.New("node test returned an empty result"))})
-			flushResponse(w)
-			return
-		}
-		status := event.Result.Status
-		if status == "" {
-			status = mihomo.NodeTestStatusFailed
-			if event.Result.Delay > 0 {
-				status = mihomo.NodeTestStatusSuccess
+			message = ipc.StreamEvent{Kind: "done", Data: data}
+		case event.Result == nil:
+			message = ipc.StreamEvent{Kind: "error", Error: capabilityErrorBody(errors.New("node test returned an empty result"))}
+		default:
+			result := event.Result
+			value := map[string]any{"done": event.Done, "total": event.Total, "name": result.Name, "delayMs": result.Delay, "status": reportedNodeDelayStatus(result)}
+			if !result.TestedAt.IsZero() {
+				value["testedAt"] = result.TestedAt
 			}
+			if result.DownloadStatus != "" {
+				value["downloadStatus"], value["downloadMBps"] = result.DownloadStatus, result.DownloadMBps
+			}
+			if !result.DownloadTestedAt.IsZero() {
+				value["downloadTestedAt"] = result.DownloadTestedAt
+			}
+			data, _ := json.Marshal(value)
+			message = ipc.StreamEvent{Kind: "event", Data: data}
 		}
-		value := map[string]any{"done": event.Done, "total": event.Total, "name": event.Result.Name, "delayMs": event.Result.Delay, "status": status}
-		if !event.Result.TestedAt.IsZero() {
-			value["testedAt"] = event.Result.TestedAt
-		}
-		data, _ := json.Marshal(value)
-		if err := writer.Write(r.Context(), ipc.StreamEvent{Kind: "event", Data: data}); err != nil {
+		if err := writer.Write(ctx, message); err != nil {
 			return
 		}
-		flushResponse(w)
+		if err := response.Flush(); err != nil || message.Kind != "event" {
+			return
+		}
 	}
 }
 
@@ -599,11 +655,37 @@ func (h *capabilityHandler) connections(w http.ResponseWriter, r *http.Request) 
 	writeCapabilityResult(w, "RouteConnections", value, err)
 }
 
+const closeAllConnectionsPath = "/v1/connections/close-all"
+
+func (h *capabilityHandler) closeAllConnections(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	if strings.TrimSpace(r.Header.Get(ipc.RequestIDHeader)) == "" {
+		_ = ipc.WriteError(w, http.StatusBadRequest, "REQUEST_ID_REQUIRED", "关闭连接必须提供 MM-Request-ID", false, nil)
+		return
+	}
+	var request struct {
+		ProfileID string `json:"profileId,omitempty"`
+	}
+	if r.ContentLength != 0 {
+		if err := ipc.DecodeJSON(w, r, &request); err != nil {
+			return
+		}
+	}
+	err := h.service.CloseAllConnections(r.Context(), request.ProfileID)
+	if errors.Is(err, ErrConnectionRuntimeUnavailable) {
+		_ = ipc.WriteError(w, http.StatusConflict, "CORE_NOT_RUNNING", "mihomo core 未运行，无法关闭活动连接", true, nil)
+		return
+	}
+	writeCapabilityResult(w, "ConnectionsClosed", map[string]bool{"closed": true}, err)
+}
+
 func (h *capabilityHandler) connectionFollow(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
-	stream, err := h.service.FollowConnections(r.Context(), profileQuery(r))
+	stream, err := h.service.FollowConnections(r.Context(), profileQuery(r), r.URL.Query().Get("includeTraffic") == "true")
 	if err != nil {
 		writeCapabilityError(w, err)
 		return
@@ -747,10 +829,14 @@ func classifyCapabilityError(err error) (int, string, string, bool) {
 		return http.StatusRequestTimeout, "REQUEST_CANCELLED", "请求已取消", true
 	case errors.Is(err, legacy.ErrRestoreFailed):
 		return http.StatusInternalServerError, "RESTORE_FAILED", "模式切换恢复失败", false
+	case errors.Is(err, legacy.ErrMutationRestoreFailed):
+		return http.StatusInternalServerError, "RESTORE_FAILED", "订阅更新恢复失败", false
 	case errors.Is(err, ErrReconfigureRestoreFailed):
 		return http.StatusInternalServerError, "RESTORE_FAILED", "端口配置或旧 core 恢复失败", false
 	case errors.Is(err, legacy.ErrConnectionCloseFailed):
 		return http.StatusFailedDependency, "CONNECTION_CLOSE_FAILED", "模式已生效，但关闭活动连接失败", true
+	case errors.Is(err, errCloseAllConnectionsFailed):
+		return http.StatusBadGateway, "CONNECTION_CLOSE_FAILED", "关闭活动连接失败", true
 	case errors.Is(err, core.ErrPortConflict):
 		return http.StatusConflict, "PORT_CONFLICT", err.Error(), false
 	case errors.Is(err, ruleset.ErrNotReady):
@@ -769,6 +855,12 @@ func classifyCapabilityError(err error) (int, string, string, bool) {
 		return http.StatusNotFound, "NOT_FOUND", "节点或代理组不存在", false
 	case errors.Is(err, mihomo.ErrNodeNotInGroup), errors.Is(err, mihomo.ErrNodeNotTestable):
 		return http.StatusBadRequest, "INVALID_REQUEST", "节点不属于代理组或不可测速", false
+	case errors.Is(err, errInvalidNodeTestURL):
+		return http.StatusBadRequest, "INVALID_REQUEST", "延迟测试地址须为有效的 HTTP(S) URL，不能包含登录凭据、空白或片段", false
+	case errors.Is(err, errInvalidNodeTestMetric):
+		return http.StatusBadRequest, "INVALID_REQUEST", "测速指标必须为 both、delay 或 download", false
+	case errors.Is(err, errInvalidNodeTestSetting):
+		return http.StatusInternalServerError, "INTERNAL", "已保存的延迟测试地址无效", false
 	case errors.Is(err, store.ErrInvalid):
 		return http.StatusBadRequest, "INVALID_REQUEST", "请求参数无效", false
 	case errors.Is(err, ErrOperationConflict), errors.Is(err, legacy.ErrConflict), errors.Is(err, store.ErrConflict):

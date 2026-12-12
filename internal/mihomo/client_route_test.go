@@ -1,7 +1,9 @@
 package mihomo
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -9,7 +11,9 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -762,6 +766,9 @@ dns:
 	if len(result.Warnings) != 1 || !strings.Contains(result.Warnings[0], "node-old") || !strings.Contains(result.Warnings[0], "node-a") {
 		t.Fatalf("warnings = %#v", result.Warnings)
 	}
+	if !result.Reloaded {
+		t.Fatal("subscription update did not report its runtime reload")
+	}
 
 	updated, err := client.readConfigMap()
 	if err != nil {
@@ -843,6 +850,218 @@ func TestUpdateSubscription_RestoresConfigAndModeWhenValidationFails(t *testing.
 	}
 	if info.Mode().Perm() != 0o640 {
 		t.Fatalf("config mode = %o, want 640", info.Mode().Perm())
+	}
+}
+
+func TestUpdateSubscriptionWithRuntimeReloadsWhenSelectionsAreUnavailable(t *testing.T) {
+	tmpDir := t.TempDir()
+	configFile := filepath.Join(tmpDir, "config.yaml")
+	backupFile := filepath.Join(tmpDir, "config.yaml.bak")
+	subscriptionURLFile := filepath.Join(tmpDir, "subscription.url")
+	subscriptionServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("proxies:\n  - {name: node-new, type: socks5, server: 127.0.0.1, port: 1080}\n"))
+	}))
+	defer subscriptionServer.Close()
+
+	var mu sync.Mutex
+	reloadCount := 0
+	apiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut && r.URL.Path == "/configs" {
+			mu.Lock()
+			reloadCount++
+			mu.Unlock()
+			return
+		}
+		http.Error(w, "selection unavailable", http.StatusBadGateway)
+	}))
+	defer apiServer.Close()
+
+	if err := os.WriteFile(configFile, []byte("mode: rule\nexternal-controller: 127.0.0.1:9090\nrules:\n  - MATCH,GLOBAL\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(backupFile, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(subscriptionURLFile, []byte(subscriptionServer.URL+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	client := New(config.Paths{
+		MihomoBin: "/usr/bin/true", ConfigDir: tmpDir, ConfigFile: configFile,
+		BackupFile: backupFile, SubscriptionURL: subscriptionURLFile,
+		APIAddr: apiServer.URL,
+	})
+	result, err := client.UpdateSubscriptionWithRuntimeContext(context.Background(), true)
+	if err != nil {
+		t.Fatalf("UpdateSubscriptionWithRuntimeContext failed: %v", err)
+	}
+	if !result.Reloaded {
+		t.Fatal("running subscription update did not report reload")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if reloadCount != 1 {
+		t.Fatalf("reload count = %d, want 1", reloadCount)
+	}
+}
+
+func TestUpdateSubscriptionCancellationStopsDownload(t *testing.T) {
+	tmpDir := t.TempDir()
+	configFile := filepath.Join(tmpDir, "config.yaml")
+	backupFile := filepath.Join(tmpDir, "config.yaml.bak")
+	subscriptionURLFile := filepath.Join(tmpDir, "subscription.url")
+	started := make(chan struct{})
+	subscriptionServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		<-r.Context().Done()
+	}))
+	defer subscriptionServer.Close()
+
+	original := []byte("mode: rule\nrules:\n  - MATCH,GLOBAL\n")
+	if err := os.WriteFile(configFile, original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(backupFile, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(subscriptionURLFile, []byte(subscriptionServer.URL+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	client := New(config.Paths{
+		MihomoBin: "/usr/bin/true", ConfigDir: tmpDir, ConfigFile: configFile,
+		BackupFile: backupFile, SubscriptionURL: subscriptionURLFile,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := client.UpdateSubscriptionWithRuntimeContext(ctx, false)
+		done <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		cancel()
+		t.Fatal("subscription request did not start")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("update error = %v, want cancellation", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("subscription download did not stop promptly")
+	}
+	after, err := os.ReadFile(configFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(original) {
+		t.Fatalf("config changed after canceled download: %q", after)
+	}
+}
+
+func TestUpdateSubscriptionCancellationAfterPublicationCompletesCommit(t *testing.T) {
+	tmpDir := t.TempDir()
+	configFile := filepath.Join(tmpDir, "config.yaml")
+	backupFile := filepath.Join(tmpDir, "config.yaml.bak")
+	subscriptionURLFile := filepath.Join(tmpDir, "subscription.url")
+	marker := filepath.Join(tmpDir, "validation-started")
+	validator := filepath.Join(tmpDir, "mihomo")
+	script := "#!/bin/sh\ntouch '" + marker + "'\nexec sleep 1\n"
+	if err := os.WriteFile(validator, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	subscriptionServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("proxies:\n  - {name: node-new, type: socks5, server: 127.0.0.1, port: 1080}\n"))
+	}))
+	defer subscriptionServer.Close()
+	original := []byte("mode: rule\nrules:\n  - MATCH,GLOBAL\n")
+	if err := os.WriteFile(configFile, original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(backupFile, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(subscriptionURLFile, []byte(subscriptionServer.URL+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	client := New(config.Paths{
+		MihomoBin: validator, ConfigDir: tmpDir, ConfigFile: configFile,
+		BackupFile: backupFile, SubscriptionURL: subscriptionURLFile,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := client.UpdateSubscriptionWithRuntimeContext(ctx, false)
+		done <- err
+	}()
+	deadline := time.After(2 * time.Second)
+	for {
+		if _, err := os.Stat(marker); err == nil {
+			break
+		}
+		select {
+		case <-deadline:
+			cancel()
+			t.Fatal("configuration validation did not start")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("update failed after publication began: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("subscription transaction did not finish")
+	}
+	updated, err := os.ReadFile(configFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(updated) == string(original) {
+		t.Fatal("subscription config was not committed after publication began")
+	}
+}
+
+func TestDownloadSubscriptionRetryBackoffIsCancelable(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		http.Error(w, "temporary failure", http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	client := New(config.Paths{})
+	go func() {
+		_, err := client.downloadSubscriptionWithRetry(ctx, server.URL, 3)
+		done <- err
+	}()
+	deadline := time.After(time.Second)
+	for requests.Load() == 0 {
+		select {
+		case <-deadline:
+			t.Fatal("subscription retry did not start")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("retry error = %v, want cancellation", err)
+		}
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("retry backoff did not stop promptly")
+	}
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("request count = %d, want 1", got)
 	}
 }
 

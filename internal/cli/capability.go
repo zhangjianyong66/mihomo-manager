@@ -241,17 +241,19 @@ func newNodeCommand(deps Dependencies) *cobra.Command {
 			return deps.Capabilities.SelectGroupNode(command.Context(), selectProfile, args[0], args[1])
 		})
 	}
-	test := &cobra.Command{Use: "test", Short: "测试节点延迟", Args: noArgs}
-	var testProfile, testGroup, testNode, testOutput string
+	test := &cobra.Command{Use: "test", Short: "测试节点延迟和下载速度", Args: noArgs}
+	var testProfile, testGroup, testNode, testOutput, testURL, testMetric string
 	var concurrency, limit int
 	var timeout time.Duration
 	var showSecrets bool
 	test.Flags().StringVar(&testProfile, "profile", "", "档案 ID（默认使用活动 legacy 档案）")
 	test.Flags().StringVar(&testGroup, "group", "", "按代理组测试")
 	test.Flags().StringVar(&testNode, "node", "", "测试单个节点")
-	test.Flags().IntVar(&concurrency, "concurrency", 5, "并发数")
+	test.Flags().IntVar(&concurrency, "concurrency", 5, "批量延迟测试并发数（下载串行）")
 	test.Flags().IntVar(&limit, "limit", 120, "最多测试节点数")
 	test.Flags().DurationVar(&timeout, "timeout", 0, "超时时间")
+	test.Flags().StringVar(&testURL, "url", "", "临时覆盖延迟测试 URL")
+	test.Flags().StringVar(&testMetric, "metric", "delay", "测速指标：delay、download 或 both")
 	test.Flags().StringVar(&testOutput, "output", "text", "输出格式：text 或 ndjson")
 	test.Flags().BoolVar(&showSecrets, "show-secrets", false, "显示完整敏感信息")
 	test.SetFlagErrorFunc(invalidFlagError)
@@ -262,16 +264,85 @@ func newNodeCommand(deps Dependencies) *cobra.Command {
 		if strings.TrimSpace(testNode) != "" && (command.Flags().Changed("concurrency") || command.Flags().Changed("limit")) {
 			return &app.Error{Code: app.ErrorCodeInvalidArgument, Message: "单节点测速不能同时指定 --concurrency 或 --limit"}
 		}
+		switch testMetric {
+		case "delay", "download", "both":
+		default:
+			return &app.Error{Code: app.ErrorCodeInvalidArgument, Message: "--metric 必须为 delay、download 或 both"}
+		}
+		overrideURL := strings.TrimSpace(testURL)
+		if command.Flags().Changed("url") {
+			if err := validateNodeTestURL(overrideURL); err != nil {
+				return err
+			}
+		}
 		ctx := command.Context()
 		if timeout > 0 {
 			var cancel context.CancelFunc
 			ctx, cancel = context.WithTimeout(ctx, timeout)
 			defer cancel()
 		}
-		return streamNodeTest(command, deps.Capabilities, ctx, app.NodeTestRequest{ProfileID: domain.ProfileID(testProfile), GroupID: domain.GroupID(testGroup), NodeID: domain.NodeID(strings.TrimSpace(testNode)), Concurrency: concurrency, Limit: limit}, testOutput == "ndjson", showSecrets)
+		request := app.NodeTestRequest{
+			ProfileID:   domain.ProfileID(testProfile),
+			GroupID:     domain.GroupID(testGroup),
+			NodeID:      domain.NodeID(strings.TrimSpace(testNode)),
+			Concurrency: concurrency,
+			Limit:       limit,
+			URL:         overrideURL,
+			Metric:      testMetric,
+		}
+		return streamNodeTest(command, deps.Capabilities, ctx, request, testOutput == "ndjson", showSecrets)
 	}
-	nodeCommand.AddCommand(list, selectCommand, test)
+	nodeCommand.AddCommand(list, selectCommand, test, newNodeTestURLCommand(deps.Capabilities))
 	return nodeCommand
+}
+
+func newNodeTestURLCommand(service app.CapabilityAPI) *cobra.Command {
+	command := &cobra.Command{
+		Use:   "test-url [URL]",
+		Short: "查看或设置档案的延迟测试 URL",
+		Args: func(_ *cobra.Command, args []string) error {
+			if len(args) > 1 {
+				return &app.Error{Code: app.ErrorCodeInvalidArgument, Message: "最多接受一个延迟测试 URL"}
+			}
+			return nil
+		},
+	}
+	var profile string
+	var options OutputOptions
+	bindCapabilityOptions(command, &profile, &options)
+	command.RunE = func(command *cobra.Command, args []string) error {
+		ctx := command.Context()
+		if len(args) == 1 {
+			url := strings.TrimSpace(args[0])
+			if err := validateNodeTestURL(url); err != nil {
+				return err
+			}
+			return capabilityMutation(command, options, "node test-url", func() error {
+				return service.SetNodeTestURL(ctx, profile, url)
+			})
+		}
+		url, err := service.NodeTestURL(ctx, profile)
+		if err != nil {
+			return err
+		}
+		secret := NewURLSecret(url)
+		return capabilityResult(command, options, Result{
+			Kind: "NodeTestURL",
+			Data: func(show bool) any { return map[string]string{"url": secret.Display(show)} },
+			Table: func(w io.Writer, show bool) error {
+				_, err := fmt.Fprintf(w, "延迟测试 URL: %s\n", secret.Display(show))
+				return err
+			},
+		})
+	}
+	return command
+}
+
+func validateNodeTestURL(value string) error {
+	if err := domain.ValidateNodeTestURL(value); err != nil {
+		return &app.Error{Code: app.ErrorCodeInvalidArgument, Message: err.Error(), Err: err}
+	}
+	return nil
 }
 
 func newSubscriptionCommand(deps Dependencies) *cobra.Command {
@@ -763,32 +834,65 @@ func streamNodeTest(command *cobra.Command, service app.CapabilityAPI, ctx conte
 		if event.Result == nil {
 			continue
 		}
-		status := event.Result.Status
-		if status == "" {
-			status = app.NodeTestStatusFailed
-			if event.Result.Delay > 0 {
-				status = app.NodeTestStatusSuccess
-			}
-		}
-		if ndjson {
-			data := map[string]any{"done": event.Done, "total": event.Total, "nodeId": RedactTextOrShow(event.Result.NodeID.String(), show), "status": status, "delayMs": event.Result.Delay.Milliseconds()}
-			if !event.Result.TestedAt.IsZero() {
-				data["testedAt"] = event.Result.TestedAt
-			}
-			if err := writeJSON(command.OutOrStdout(), map[string]any{"apiVersion": APIVersion, "kind": "NodeTestEvent", "data": data, "warnings": []string{}}); err != nil {
-				return err
-			}
-		} else {
-			result := "失败"
-			if status == app.NodeTestStatusSuccess && event.Result.Delay > 0 {
-				result = fmt.Sprintf("%dms", event.Result.Delay.Milliseconds())
-			}
-			if _, err := fmt.Fprintf(command.OutOrStdout(), "%d/%d\t%s\t%s\t%s\n", event.Done, event.Total, RedactTextOrShow(event.Result.NodeID.String(), show), result, formatTestedAt(event.Result.TestedAt)); err != nil {
-				return err
-			}
+		if err := writeNodeTestResult(command.OutOrStdout(), event, request.Metric, ndjson, show); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func writeNodeTestResult(w io.Writer, event app.NodeTestEvent, metric string, ndjson, show bool) error {
+	result := event.Result
+	node := RedactTextOrShow(result.NodeID.String(), show)
+	hasDownload := metric != "delay" && result.DownloadStatus != ""
+	delayStatus := result.Status
+	if delayStatus == "" {
+		delayStatus = app.NodeTestStatusFailed
+		if result.Delay > 0 {
+			delayStatus = app.NodeTestStatusSuccess
+		}
+	}
+	if ndjson {
+		data := map[string]any{"done": event.Done, "total": event.Total, "nodeId": node}
+		if metric != "download" {
+			data["status"] = delayStatus
+			data["delayMs"] = result.Delay.Milliseconds()
+			if !result.TestedAt.IsZero() {
+				data["testedAt"] = result.TestedAt
+			}
+		}
+		if hasDownload {
+			data["downloadStatus"] = result.DownloadStatus
+			data["downloadMBps"] = result.DownloadMBps
+			if !result.DownloadTestedAt.IsZero() {
+				data["downloadTestedAt"] = result.DownloadTestedAt
+			}
+		}
+		return writeJSON(w, map[string]any{"apiVersion": APIVersion, "kind": "NodeTestEvent", "data": data, "warnings": []string{}})
+	}
+
+	download := "未返回下载结果"
+	if hasDownload {
+		download = "下载失败"
+		if result.DownloadStatus == app.NodeTestStatusSuccess {
+			download = fmt.Sprintf("下载 %.2f MB/s", result.DownloadMBps)
+		}
+	}
+	testedAt := formatTestedAt(result.TestedAt)
+	if metric == "download" {
+		_, err := fmt.Fprintf(w, "%d/%d\t%s\t%s\t%s\n", event.Done, event.Total, node, download, formatTestedAt(result.DownloadTestedAt))
+		return err
+	}
+	delay := "失败"
+	if delayStatus == app.NodeTestStatusSuccess && result.Delay > 0 {
+		delay = fmt.Sprintf("%dms", result.Delay.Milliseconds())
+	}
+	if hasDownload {
+		_, err := fmt.Fprintf(w, "%d/%d\t%s\t%s\t%s\t%s\n", event.Done, event.Total, node, delay, testedAt, download)
+		return err
+	}
+	_, err := fmt.Fprintf(w, "%d/%d\t%s\t%s\t%s\n", event.Done, event.Total, node, delay, testedAt)
+	return err
 }
 
 func formatTestedAt(value time.Time) string {

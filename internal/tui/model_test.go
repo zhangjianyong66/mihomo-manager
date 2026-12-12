@@ -16,40 +16,44 @@ import (
 
 type fakeTUIService struct {
 	app.CapabilityAPI
-	status           app.RoutingModeStatus
-	statusErr        error
-	setErr           error
-	statusCalls      int
-	setCalls         int
-	request          app.SetRoutingModeRequest
-	editOld          string
-	editNew          string
-	connectionEvents []app.ConnectionEvent
-	connectionCalls  int
-	portStatus       app.ListenerPortStatus
-	portCalls        int
-	setPortCalls     int
-	setPortRequest   app.SetListenerPortRequest
-	group            app.Group
-	testEvents       []app.NodeTestEvent
-	testCalls        int
-	testRequests     []app.NodeTestRequest
-	testContext      context.Context
-	testContexts     []context.Context
-	testStreams      []chan app.NodeTestEvent
-	selectedGroup    string
-	selectedNode     string
-	restartCalls     int
-	restartProgress  []app.DaemonRestartProgress
-	restartResult    app.DaemonRestartResult
-	restartErr       error
-	coreActions      []string
-	coreActionErr    error
-	coreStatus       app.CoreStatus
-	coreStatusErr    error
-	routeRules       app.RouteRules
-	routeRulesErr    error
-	routeMutations   []routeRuleMutation
+	status             app.RoutingModeStatus
+	statusErr          error
+	setErr             error
+	statusCalls        int
+	setCalls           int
+	request            app.SetRoutingModeRequest
+	editOld            string
+	editNew            string
+	connectionEvents   []app.ConnectionEvent
+	connectionCalls    int
+	connectionRequests []app.ConnectionRequest
+	connectionContexts []context.Context
+	closeProfiles      []string
+	closeErr           error
+	portStatus         app.ListenerPortStatus
+	portCalls          int
+	setPortCalls       int
+	setPortRequest     app.SetListenerPortRequest
+	group              app.Group
+	testEvents         []app.NodeTestEvent
+	testCalls          int
+	testRequests       []app.NodeTestRequest
+	testContext        context.Context
+	testContexts       []context.Context
+	testStreams        []chan app.NodeTestEvent
+	selectedGroup      string
+	selectedNode       string
+	restartCalls       int
+	restartProgress    []app.DaemonRestartProgress
+	restartResult      app.DaemonRestartResult
+	restartErr         error
+	coreActions        []string
+	coreActionErr      error
+	coreStatus         app.CoreStatus
+	coreStatusErr      error
+	routeRules         app.RouteRules
+	routeRulesErr      error
+	routeMutations     []routeRuleMutation
 }
 
 type routeRuleMutation struct {
@@ -117,14 +121,21 @@ func (f *fakeTUIService) SetMode(_ context.Context, request app.SetRoutingModeRe
 
 func (*fakeTUIService) EditConfig(context.Context, string) error { return nil }
 
-func (f *fakeTUIService) FollowConnections(context.Context, app.ConnectionRequest) <-chan app.ConnectionEvent {
+func (f *fakeTUIService) FollowConnections(ctx context.Context, request app.ConnectionRequest) <-chan app.ConnectionEvent {
 	f.connectionCalls++
+	f.connectionRequests = append(f.connectionRequests, request)
+	f.connectionContexts = append(f.connectionContexts, ctx)
 	result := make(chan app.ConnectionEvent, len(f.connectionEvents))
 	for _, event := range f.connectionEvents {
 		result <- event
 	}
 	close(result)
 	return result
+}
+
+func (f *fakeTUIService) CloseAllConnections(_ context.Context, profileID string) error {
+	f.closeProfiles = append(f.closeProfiles, profileID)
+	return f.closeErr
 }
 
 func (f *fakeTUIService) EditWhitelist(_ context.Context, _, oldValue, newValue string) error {
@@ -354,7 +365,7 @@ func TestNodeListSingleAndBatchTestsUseExplicitRequests(t *testing.T) {
 	}
 	next, _ = model.Update(command())
 	model = next.(Model)
-	if fake.testCalls != 1 || fake.testRequests[0].NodeID != "node-a" || fake.testRequests[0].GroupID != "GLOBAL" {
+	if fake.testCalls != 1 || fake.testRequests[0].NodeID != "node-a" || fake.testRequests[0].GroupID != "GLOBAL" || fake.testRequests[0].Metric != "delay" {
 		t.Fatalf("unexpected single request: %+v", fake.testRequests)
 	}
 
@@ -364,7 +375,7 @@ func TestNodeListSingleAndBatchTestsUseExplicitRequests(t *testing.T) {
 		t.Fatal("batch test command is nil")
 	}
 	_, _ = model.Update(command())
-	if fake.testCalls != 2 || fake.testRequests[1].NodeID != "" || fake.testRequests[1].Concurrency != 5 || fake.testRequests[1].Limit != 0 {
+	if fake.testCalls != 2 || fake.testRequests[1].NodeID != "" || fake.testRequests[1].Concurrency != 5 || fake.testRequests[1].Limit != 0 || fake.testRequests[1].Metric != "delay" {
 		t.Fatalf("unexpected batch request: %+v", fake.testRequests)
 	}
 }
@@ -437,6 +448,8 @@ func TestNodeListQueuesSingleTestsWithoutCancellingActiveStream(t *testing.T) {
 		},
 	})
 	model = next.(Model)
+	wantNodeB := app.NodeTestRequest{GroupID: "GLOBAL", NodeID: "node-b", Metric: "delay"}
+	wantNodeC := app.NodeTestRequest{GroupID: "GLOBAL", NodeID: "node-c", Metric: "delay"}
 
 	next, command := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("t")})
 	model = next.(Model)
@@ -456,7 +469,7 @@ func TestNodeListQueuesSingleTestsWithoutCancellingActiveStream(t *testing.T) {
 	model = next.(Model)
 	next, command = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("t")})
 	model = next.(Model)
-	if command != nil || !reflect.DeepEqual(model.nodeTestQueue, []domain.NodeID{"node-b"}) {
+	if command != nil || !reflect.DeepEqual(model.nodeTestQueue, []app.NodeTestRequest{wantNodeB}) {
 		t.Fatalf("second node was not queued: command=%v queue=%v", command != nil, model.nodeTestQueue)
 	}
 	next, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("t")})
@@ -468,7 +481,7 @@ func TestNodeListQueuesSingleTestsWithoutCancellingActiveStream(t *testing.T) {
 	model = next.(Model)
 	next, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("t")})
 	model = next.(Model)
-	if !reflect.DeepEqual(model.nodeTestQueue, []domain.NodeID{"node-b", "node-c"}) || !strings.Contains(model.View(), "待测 2") || !strings.Contains(model.View(), "已加入队列: node-c") {
+	if !reflect.DeepEqual(model.nodeTestQueue, []app.NodeTestRequest{wantNodeB, wantNodeC}) || !strings.Contains(model.View(), "待测 2") || !strings.Contains(model.View(), "已加入队列: node-c") {
 		t.Fatalf("single queue state is not visible: queue=%v view=%s", model.nodeTestQueue, model.View())
 	}
 	select {
@@ -480,7 +493,7 @@ func TestNodeListQueuesSingleTestsWithoutCancellingActiveStream(t *testing.T) {
 	streams[0] <- app.NodeTestEvent{Done: 1, Total: 1, Finished: true}
 	next, command = model.Update(wait())
 	model = next.(Model)
-	if command == nil || model.nodeTestCurrent != "node-b" || !reflect.DeepEqual(model.nodeTestQueue, []domain.NodeID{"node-c"}) {
+	if command == nil || model.nodeTestCurrent != "node-b" || !reflect.DeepEqual(model.nodeTestQueue, []app.NodeTestRequest{wantNodeC}) {
 		t.Fatalf("queue did not advance to node-b: current=%q queue=%v", model.nodeTestCurrent, model.nodeTestQueue)
 	}
 	started = command().(nodeTestStartedMsg)
@@ -674,8 +687,66 @@ func TestNodeSelectionDoesNotClearHistoryOrStartTest(t *testing.T) {
 	}
 	next, _ = model.Update(command())
 	model = next.(Model)
-	if fake.selectedGroup != "GLOBAL" || fake.selectedNode != "node-a" || fake.testCalls != 0 || model.nodeResults["node-a"].Delay != 20*time.Millisecond {
-		t.Fatalf("selection changed test state: group=%q node=%q calls=%d results=%+v", fake.selectedGroup, fake.selectedNode, fake.testCalls, model.nodeResults)
+	if fake.selectedGroup != "GLOBAL" || fake.selectedNode != "node-a" || fake.testCalls != 0 || len(fake.closeProfiles) != 0 || model.nodeResults["node-a"].Delay != 20*time.Millisecond {
+		t.Fatalf("selection changed test or connection state: group=%q node=%q tests=%d closes=%v results=%+v", fake.selectedGroup, fake.selectedNode, fake.testCalls, fake.closeProfiles, model.nodeResults)
+	}
+}
+
+func TestNodeListCloseAllConnectionsKeepsSelectionAndTests(t *testing.T) {
+	fake := &fakeTUIService{}
+	model := New(fake)
+	next, _ := model.enterLoadedGroup(app.Group{
+		ID: "GLOBAL", Name: "GLOBAL", SelectedNodeID: "node-a", NodeIDs: []domain.NodeID{"node-a", "node-b"},
+	})
+	model = next.(Model)
+	press := func(key tea.KeyType, runes ...rune) tea.Cmd {
+		next, cmd := model.Update(tea.KeyMsg{Type: key, Runes: runes})
+		model = next.(Model)
+		return cmd
+	}
+	press(tea.KeyRunes, 'u')
+	press(tea.KeyCtrlX)
+	if model.closeConnectionsConfirm || !model.nodeTestURLInput.Focused() {
+		t.Fatal("Ctrl+X opened a confirmation while editing the delay URL")
+	}
+	press(tea.KeyEsc)
+	if cmd := press(tea.KeyRunes, 't'); cmd == nil {
+		t.Fatal("node test did not start")
+	}
+	defer model.cancelNodeTest("")
+	press(tea.KeyDown)
+	press(tea.KeyRunes, 't')
+	if model.actionIndex != 1 || len(model.nodeTestQueue) != 1 {
+		t.Fatal("expected the second node to be queued")
+	}
+	generation := model.switchTestGeneration
+	if !strings.Contains(model.View(), "Ctrl+X 断开全部连接") || press(tea.KeyCtrlX) != nil || !model.closeConnectionsConfirm {
+		t.Fatal("node list did not offer confirmation without executing")
+	}
+	if press(tea.KeyEsc) != nil || model.closeConnectionsConfirm || model.nodeTestMode != nodeTestSingle || len(fake.closeProfiles) != 0 {
+		t.Fatal("Escape did not cancel only the connection-close confirmation")
+	}
+	press(tea.KeyCtrlX)
+	command := press(tea.KeyEnter)
+	if command == nil || !model.closeConnectionsPending || len(fake.closeProfiles) != 0 {
+		t.Fatal("connection close should be deferred")
+	}
+	if press(tea.KeyCtrlX) != nil || press(tea.KeyEnter) != nil || model.closeConnectionsConfirm {
+		t.Fatal("the pending connection close accepted a duplicate action")
+	}
+	delay := app.NodeDelay{NodeID: "node-a", Status: app.NodeTestStatusSuccess, Delay: 20 * time.Millisecond}
+	next, wait := model.Update(switchNodeTestMsg{generation: generation, event: app.NodeTestEvent{Done: 1, Total: 1, Result: &delay}, ok: true})
+	model = next.(Model)
+	if wait == nil || model.nodeResults["node-a"].Delay != delay.Delay {
+		t.Fatal("node-test events stopped while closing connections")
+	}
+	next, _ = model.Update(command())
+	model = next.(Model)
+	if model.page != actionMenu || model.actionCtx != "group_nodes" || model.actionIndex != 1 || model.currentNodeName != "node-a" || model.nodeTestMode != nodeTestSingle || len(model.nodeTestQueue) != 1 {
+		t.Fatal("closing connections changed the node list, selection, or test queue")
+	}
+	if !reflect.DeepEqual(fake.closeProfiles, []string{""}) || model.closeConnectionsPending || !strings.Contains(model.View(), "已断开全部连接") {
+		t.Fatalf("connection close did not complete for the active profile: calls=%v, view=%s", fake.closeProfiles, model.View())
 	}
 }
 
@@ -1033,19 +1104,304 @@ func TestConnectionsPageStartsDeferredReducesEventsAndRendersStableRows(t *testi
 func TestConnectionsViewUsesFixedWideColumnsAndNarrowRows(t *testing.T) {
 	model := New(&fakeTUIService{})
 	model.actionCtx, model.page = "connections_live", actionMenu
-	model.connections = map[string]app.Connection{"a": {ID: "a", DestinationIP: "2001:db8::1", DestinationPort: 53, Network: "udp", Rule: "Match", Chains: []string{"DIRECT"}, FinalNode: "DIRECT", Upload: 1, Download: 2}}
+	model.connections = map[string]app.Connection{"a": {ID: "a", Host: "dns.example.com", DestinationIP: "2001:db8::1", DestinationPort: 53, Network: "udp", Rule: "Match", Chains: []string{"DIRECT"}, FinalNode: "DIRECT", Upload: 1, Download: 2}}
 	model.connectionLastAction = map[string]app.ConnectionAction{"a": app.ConnectionActionOpen}
-	model.width, model.height = 120, 24
+	model.width, model.height = 136, 24
 	wide := model.View()
-	for _, expected := range []string{"事件", "目标", "网络", "规则", "最终节点", "[2001:db8::1]:53"} {
+	for _, expected := range []string{"事件", "目标域名", "目标 IP", "网络", "规则", "最终节点", "dns.example.com:53", "2001:db8::1"} {
 		if !strings.Contains(wide, expected) {
 			t.Fatalf("wide view missing %q: %s", expected, wide)
 		}
 	}
 	model.width = 48
 	narrow := model.View()
-	if !strings.Contains(narrow, "open  [2001:db8::1]:53  udp\n") || !strings.Contains(narrow, "Match | DIRECT | 1B/2B") {
+	if !strings.Contains(narrow, "open  域名 dns.example.com:53\n") ||
+		!strings.Contains(narrow, "  IP 2001:db8::1\n") ||
+		!strings.Contains(narrow, "Match | DIRECT | 累计 ↑ 0.0 KB ↓ 0.0 KB") {
 		t.Fatalf("narrow view is not stable: %s", narrow)
+	}
+	for _, line := range strings.Split(narrow, "\n") {
+		if lipgloss.Width(line) > model.width {
+			t.Errorf("narrow line exceeds terminal width %d: width=%d line=%q", model.width, lipgloss.Width(line), line)
+		}
+	}
+	for _, width := range []int{96, 120, 133, 134, 136, 160} {
+		model.width = width
+		for _, line := range strings.Split(model.View(), "\n") {
+			if lipgloss.Width(line) > width {
+				t.Errorf("connection view line exceeds terminal width %d: width=%d line=%q", width, lipgloss.Width(line), line)
+			}
+		}
+	}
+}
+
+func TestTUIConnectionEndpointsKeepDomainAndDestinationIPSeparate(t *testing.T) {
+	connection := app.Connection{Host: "api.example.com", DestinationIP: "2001:db8::10", DestinationPort: 443}
+	if got := tuiConnectionDomain(connection); got != "api.example.com:443" {
+		t.Fatalf("domain endpoint = %q", got)
+	}
+	if got := tuiConnectionIP(connection); got != "2001:db8::10" {
+		t.Fatalf("IP endpoint = %q", got)
+	}
+	if got := tuiConnectionDomain(app.Connection{DestinationIP: "192.0.2.1"}); got != "-" {
+		t.Fatalf("missing domain = %q", got)
+	}
+}
+
+func TestConnectionsTrafficUnitTogglesBetweenKBAndMB(t *testing.T) {
+	model := New(&fakeTUIService{})
+	model.actionCtx, model.page = "connections_live", actionMenu
+	model.connections = map[string]app.Connection{"a": {
+		ID: "a", Host: "example.com", Upload: 1024 * 1024, Download: 2 * 1024 * 1024,
+	}}
+	model.connectionLastAction = map[string]app.ConnectionAction{"a": app.ConnectionActionOpen}
+	model.width, model.height = 136, 24
+
+	if view := model.View(); !strings.Contains(view, "上传(KB)") || !strings.Contains(view, "1024.0 KB") || !strings.Contains(view, "2048.0 KB") {
+		t.Fatalf("default KB view is incorrect: %s", view)
+	}
+
+	next, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("u")})
+	model = next.(Model)
+	if view := model.View(); !strings.Contains(view, "上传(MB)") || !strings.Contains(view, "1.0 MB") || !strings.Contains(view, "2.0 MB") {
+		t.Fatalf("MB view is incorrect: %s", view)
+	}
+
+	next, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("u")})
+	model = next.(Model)
+	if view := model.View(); !strings.Contains(view, "上传(KB)") || !strings.Contains(view, "1024.0 KB") {
+		t.Fatalf("returning to KB view is incorrect: %s", view)
+	}
+}
+
+func TestTUIConnectionFilterMatchesFieldsCaseInsensitivelyAndLiterally(t *testing.T) {
+	connection := app.Connection{
+		Host: "Example.COM", DestinationIP: "2001:db8::1", DestinationPort: 443,
+		Network: "TCP", Rule: "MATCH[rule]", RulePayload: "api.*.example.net",
+		Chains: []string{"Proxy Group", "Relay"}, FinalNode: "Node-A",
+	}
+	for _, filter := range []string{
+		"EXAMPLE.com", "2001:DB8::1", "443", "tcp", "match[rule]", "api.*.example.net",
+		"proxy group", "RELAY", "node-a", "update",
+	} {
+		if !tuiConnectionMatchesFilter(filter, connection, app.ConnectionActionUpdate) {
+			t.Errorf("filter %q did not match connection", filter)
+		}
+	}
+	if tuiConnectionMatchesFilter("does-not-match", connection, app.ConnectionActionUpdate) {
+		t.Fatal("unmatched filter matched connection")
+	}
+}
+
+func TestConnectionsViewFiltersActiveRowsAndKeepsClosedNotice(t *testing.T) {
+	model := New(&fakeTUIService{})
+	model.actionCtx, model.page = "connections_live", actionMenu
+	model.connections = map[string]app.Connection{
+		"a": {ID: "a", Host: "api.example.com", DestinationPort: 443, Network: "tcp", Rule: "Domain", FinalNode: "Proxy"},
+		"b": {ID: "b", Host: "other.example.com", DestinationPort: 443, Network: "tcp", Rule: "Domain", FinalNode: "Proxy"},
+	}
+	model.connectionLastAction = map[string]app.ConnectionAction{"a": app.ConnectionActionOpen, "b": app.ConnectionActionOpen}
+	model.connectionClosed = []app.Connection{{Host: "closed.example.com", DestinationPort: 443}}
+	model.connectionFilter = "api.EXAMPLE.COM"
+	model.input.SetValue(model.connectionFilter)
+	model.width, model.height = 120, 24
+
+	view := model.View()
+	for _, expected := range []string{"api.example.com:443", "最近关闭：closed.example.com:443", "匹配 1/2", "api.EXAMPLE.COM"} {
+		if !strings.Contains(view, expected) {
+			t.Errorf("filtered view missing %q: %s", expected, view)
+		}
+	}
+	if strings.Contains(view, "other.example.com:443") {
+		t.Fatalf("filtered view contains an unmatched connection: %s", view)
+	}
+
+	model.connectionFilter = "no-such-connection"
+	model.input.SetValue(model.connectionFilter)
+	view = model.View()
+	if !strings.Contains(view, "没有匹配的活动连接") || !strings.Contains(view, "最近关闭：closed.example.com:443") {
+		t.Fatalf("empty filter result or independent closed notice missing: %s", view)
+	}
+}
+
+func TestConnectionsFilterKeyboardFlowAndLiveUpdates(t *testing.T) {
+	model := New(&fakeTUIService{})
+	model.actionCtx, model.page = "connections_live", actionMenu
+	model.connectionFilter = "old"
+	model.input.SetValue("old")
+	model.connections = map[string]app.Connection{
+		"a": {ID: "a", Host: "old.example.com"},
+		"b": {ID: "b", Host: "old2.example.com"},
+		"c": {ID: "c", Host: "old3.example.com"},
+		"d": {ID: "d", Host: "old4.example.com"},
+	}
+	model.width, model.height = 120, 10
+
+	for index := 0; index < 2; index++ {
+		next, _ := model.Update(tea.KeyMsg{Type: tea.KeyDown})
+		model = next.(Model)
+	}
+	if model.connectionScroll != 2 {
+		t.Fatalf("scroll=%d, want filtered-list position 2", model.connectionScroll)
+	}
+
+	next, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("/")})
+	model = next.(Model)
+	if model.page != actionMenu || model.actionCtx != "connections_live" || !model.input.Focused() {
+		t.Fatalf("filter did not focus inline: page=%v ctx=%s focused=%v", model.page, model.actionCtx, model.input.Focused())
+	}
+
+	next, _ = model.Update(tea.KeyMsg{Type: tea.KeyCtrlU})
+	model = next.(Model)
+	if model.connectionFilter != "" || model.input.Value() != "" {
+		t.Fatalf("Ctrl+U did not clear the focused filter")
+	}
+
+	channel := make(chan app.ConnectionEvent)
+	next, command := model.Update(connectionEventMsg{
+		ch: channel, ok: true, generation: model.connectionFollowGeneration,
+		event: app.ConnectionEvent{Action: app.ConnectionActionOpen, Connection: &app.Connection{ID: "new", Host: "new.example.com"}},
+	})
+	model = next.(Model)
+	if _, exists := model.connections["new"]; !exists || command == nil || model.page != actionMenu {
+		t.Fatal("connection updates stopped or changed pages while the filter was focused")
+	}
+
+	for _, char := range "new" {
+		next, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{char}})
+		model = next.(Model)
+		if model.page != actionMenu {
+			t.Fatal("typing in the filter changed pages")
+		}
+	}
+	if model.connectionFilter != "new" || len(model.filteredConnectionIDs()) != 1 {
+		t.Fatalf("filter did not update per key: filter=%q ids=%v", model.connectionFilter, model.filteredConnectionIDs())
+	}
+
+	next, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	model = next.(Model)
+	if model.page != actionMenu || model.actionCtx != "connections_live" || model.connectionFilter != "new" || model.input.Focused() {
+		t.Fatalf("Enter did not move focus to the list: page=%v ctx=%s filter=%q focused=%v", model.page, model.actionCtx, model.connectionFilter, model.input.Focused())
+	}
+
+	next, _ = model.Update(tea.KeyMsg{Type: tea.KeyTab})
+	model = next.(Model)
+	if !model.input.Focused() || model.page != actionMenu {
+		t.Fatal("Tab did not return focus to the inline filter")
+	}
+	next, _ = model.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	model = next.(Model)
+	if model.input.Focused() || model.page != actionMenu || model.connectionFilter != "new" {
+		t.Fatalf("Esc did not preserve the filter while moving focus to the list")
+	}
+
+	next, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("c")})
+	model = next.(Model)
+	if model.connectionFilter != "" || len(model.filteredConnectionIDs()) != len(model.connections) {
+		t.Fatalf("c did not clear filter: filter=%q visible=%d total=%d", model.connectionFilter, len(model.filteredConnectionIDs()), len(model.connections))
+	}
+
+	next, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("/")})
+	model = next.(Model)
+	if !model.input.Focused() {
+		t.Fatal("/ did not focus the inline filter")
+	}
+	for _, char := range "old" {
+		next, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{char}})
+		model = next.(Model)
+	}
+	if model.connectionFilter != "old" || len(model.filteredConnectionIDs()) != 4 {
+		t.Fatalf("typing old did not filter immediately: filter=%q ids=%v", model.connectionFilter, model.filteredConnectionIDs())
+	}
+	next, _ = model.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	model = next.(Model)
+	if model.input.Focused() || model.connectionFilter != "old" {
+		t.Fatal("Esc while editing did not preserve the current filter")
+	}
+
+	next, _ = model.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	model = next.(Model)
+	if model.page != mainMenu || model.connectionFilter != "" || model.input.Value() != "" || model.input.Focused() {
+		t.Fatal("Esc from the list did not leave and reset the live connections page")
+	}
+	model.connectionFilter = "old"
+	model.input.SetValue("old")
+	model.connectionScroll = 1
+	model.page = mainMenu
+	model.mainIndex = 1
+	next, command = model.updateMain(tea.KeyMsg{Type: tea.KeyEnter})
+	model = next.(Model)
+	if model.connectionFilter != "" || model.input.Value() != "" || model.connectionScroll != 0 || !model.input.Focused() || command == nil {
+		t.Fatalf("re-entering live connections did not reset state and focus inline filter")
+	}
+	model.cancelConnectionFollow()
+}
+
+func TestConnectionsCloseAllPreservesFocusedFilterAndFollow(t *testing.T) {
+	fake := &fakeTUIService{
+		closeErr: &app.Error{Code: app.ErrorCodeConflict, Message: "Core 当前未运行"},
+	}
+	model := New(fake)
+	model.mainIndex = 1
+	model.width, model.height = 120, 10
+	var canceled bool
+	press := func(key tea.KeyType) tea.Cmd {
+		next, cmd := model.Update(tea.KeyMsg{Type: key})
+		model = next.(Model)
+		return cmd
+	}
+	if cmd := press(tea.KeyEnter); cmd == nil {
+		t.Fatal("live page did not schedule connection follow")
+	}
+	defer model.cancelConnectionFollow()
+	stopFollow := model.connectionFollowCancel
+	model.connectionFollowCancel = func() {
+		canceled = true
+		stopFollow()
+	}
+	model.connections = map[string]app.Connection{
+		"a": {ID: "a", Host: "app.example.com"},
+		"b": {ID: "b", Host: "b.app.example.com"},
+		"c": {ID: "c", Host: "c.app.example.com"},
+		"d": {ID: "d", Host: "d.app.example.com"},
+		"e": {ID: "e", Host: "filtered-out.example.com"},
+	}
+	model.input.SetValue("app.example.com")
+	model.connectionFilter = model.input.Value()
+	model.connectionScroll = 1
+	if cmd := press(tea.KeyCtrlX); cmd != nil || !model.closeConnectionsConfirm {
+		t.Fatal("Ctrl+X did not open a confirmation above the focused filter")
+	}
+	view := model.View()
+	for _, expected := range []string{"当前 Core 的全部连接", "被筛选隐藏的连接", "自动重连", "Enter 确认断开", "Esc 取消"} {
+		if !strings.Contains(view, expected) {
+			t.Fatalf("confirmation omitted %q: %s", expected, view)
+		}
+	}
+	if press(tea.KeyEsc) != nil || !model.input.Focused() || model.connectionScroll != 1 || len(fake.closeProfiles) != 0 {
+		t.Fatal("canceling confirmation changed the focused connection page")
+	}
+	press(tea.KeyCtrlX)
+	command := press(tea.KeyEnter)
+	if command == nil || !model.input.Focused() || len(fake.closeProfiles) != 0 {
+		t.Fatal("confirmation did not defer the operation and keep filter focus")
+	}
+	next, wait := model.Update(connectionEventMsg{
+		ch: make(chan app.ConnectionEvent), ok: true, generation: model.connectionFollowGeneration,
+		event: app.ConnectionEvent{Action: app.ConnectionActionOpen, Connection: &app.Connection{ID: "f", Host: "new.example.com"}},
+	})
+	model = next.(Model)
+	if wait == nil || model.connections["f"].Host != "new.example.com" {
+		t.Fatal("connection events stopped while closing connections")
+	}
+	next, _ = model.Update(command())
+	model = next.(Model)
+	if model.actionCtx != "connections_live" || model.page != actionMenu || canceled || !model.input.Focused() || model.connectionFilter != "app.example.com" || model.input.Value() != "app.example.com" || model.connectionScroll != 1 || len(model.connections) != 6 {
+		t.Fatal("connection close changed the page, stream, filter, scroll, or live connection rows")
+	}
+	view = model.View()
+	if !reflect.DeepEqual(fake.closeProfiles, []string{""}) || model.closeConnectionsPending || !strings.Contains(view, "断开全部连接失败") || !strings.Contains(view, "Core 当前未运行") {
+		t.Fatalf("connection close failure was not shown: calls=%v, view=%s", fake.closeProfiles, view)
 	}
 }
 

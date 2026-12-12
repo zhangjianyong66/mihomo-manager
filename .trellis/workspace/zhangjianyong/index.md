@@ -8,8 +8,8 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 30
-- **Last Active**: 2026-08-15
+- **Total Sessions**: 35
+- **Last Active**: 2026-12-12
 <!-- @@@/auto:current-status -->
 
 ---
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~927 | Active |
+| `journal-1.md` | ~1036 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,11 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 35 | 2026-12-12 | 实时连接页展示 Core 总速和单连接网速 | - | `master` |
+| 34 | 2026-12-06 | CLI 实时连接显示域名和目标 IP | - | `master` |
+| 33 | 2026-12-06 | 手动断开当前 Core 全部连接 | - | `master` |
+| 32 | 2026-12-06 | 节点列表默认仅延迟与 Enter 保存测速地址 | - | `master` |
+| 31 | 2026-12-06 | 节点双指标测速与列表内延迟 URL 设置 | - | `master` |
 | 30 | 2026-08-15 | 修复规则集引导启动 | `c0b0796` | `master` |
 | 29 | 2026-08-15 | 完成域名与IP分流规则 | `6112f60` | `master` |
 | 28 | 2026-08-15 | 高亮节点列表当前光标行 | `9df9382` | `master` |

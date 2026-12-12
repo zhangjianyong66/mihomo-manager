@@ -13,13 +13,19 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/zhangjianyong66/mihomo-manager/internal/domain"
 	"github.com/zhangjianyong66/mihomo-manager/internal/ipc"
+	"github.com/zhangjianyong66/mihomo-manager/internal/mihomo"
 )
 
 func TestCapabilityRoutesLegacyThroughUnixIPC(t *testing.T) {
+	const storedTestURL = "https://example.invalid/delay?code=204"
+	const explicitTestURL = "https://example.invalid/other"
+	var lastDelayURL atomic.Value
 	runtimeAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/proxies":
@@ -27,6 +33,7 @@ func TestCapabilityRoutesLegacyThroughUnixIPC(t *testing.T) {
 		case r.URL.Path == "/proxies/GLOBAL" && r.Method == http.MethodGet:
 			_, _ = w.Write([]byte(`{"now":"node-a","all":["node-a"]}`))
 		case r.URL.Path == "/proxies/node-a/delay":
+			lastDelayURL.Store(r.URL.Query().Get("url"))
 			_, _ = w.Write([]byte(`{"delay":25}`))
 		default:
 			w.WriteHeader(http.StatusNoContent)
@@ -55,7 +62,24 @@ func TestCapabilityRoutesLegacyThroughUnixIPC(t *testing.T) {
 		t.Fatal(err)
 	}
 	fakeCore := filepath.Join(root, "mihomo")
-	if err := os.WriteFile(fakeCore, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+	probeFixture := filepath.Join(root, "probe")
+	if err := os.Mkdir(probeFixture, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MM_TEST_PROBE_FIXTURE", probeFixture)
+	probeScript := `#!/bin/sh
+if [ "$1" != "-d" ]; then
+	exit 0
+fi
+printf '%s\n' "$2" >> "$MM_TEST_PROBE_FIXTURE/started"
+if [ ! -f "$MM_TEST_PROBE_FIXTURE/enable" ]; then
+	exit 0
+fi
+trap 'printf "%s\n" "$$" > "$MM_TEST_PROBE_FIXTURE/terminated"; while [ ! -f "$MM_TEST_PROBE_FIXTURE/release" ]; do sleep 0.01; done; exit 0' TERM
+printf "%s\n" "$2" > "$MM_TEST_PROBE_FIXTURE/dir"
+while :; do sleep 0.01; done
+`
+	if err := os.WriteFile(fakeCore, []byte(probeScript), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("CONFIG_DIR", configDir)
@@ -70,6 +94,7 @@ func TestCapabilityRoutesLegacyThroughUnixIPC(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	server := New(Options{Paths: paths, CoreAdapter: &managerFakeAdapter{}})
 	done := make(chan error, 1)
 	go func() { done <- server.Run(ctx) }()
@@ -118,6 +143,21 @@ func TestCapabilityRoutesLegacyThroughUnixIPC(t *testing.T) {
 	assertIPCCode(client.Do(context.Background(), http.MethodPut, "/v1/mode", "mode-integration", map[string]any{"mode": "rule"}, &modeStatus), "REQUEST_ID_CONFLICT")
 	assertIPCCode(client.Do(context.Background(), http.MethodPut, "/v1/mode", "", modeRequest, &modeStatus), "REQUEST_ID_REQUIRED")
 	assertIPCCode(client.Do(context.Background(), http.MethodPut, "/v1/mode", "mode-invalid", map[string]any{"mode": "invalid"}, &modeStatus), "INVALID_ROUTING_MODE")
+	var testURL NodeTestURLInfo
+	if err := client.Do(context.Background(), http.MethodGet, "/v1/nodes/test-url", "", nil, &testURL); err != nil || testURL.URL != domain.DefaultNodeTestURL {
+		cancel()
+		t.Fatalf("default node test URL = %+v, %v", testURL, err)
+	}
+	assertIPCCode(client.Do(context.Background(), http.MethodPut, "/v1/nodes/test-url", "invalid-test-url", map[string]string{"url": "file:///tmp/input"}, &testURL), "INVALID_REQUEST")
+	if err := client.Do(context.Background(), http.MethodPut, "/v1/nodes/test-url", "set-test-url", map[string]string{"url": storedTestURL}, &testURL); err != nil || testURL.URL != storedTestURL {
+		cancel()
+		t.Fatalf("set node test URL = %+v, %v", testURL, err)
+	}
+	otherClient := ipc.NewClient(paths.Socket)
+	if err := otherClient.Do(context.Background(), http.MethodGet, "/v1/nodes/test-url?profileId=legacy-mihomo", "", nil, &testURL); err != nil || testURL.URL != storedTestURL {
+		cancel()
+		t.Fatalf("persisted node test URL = %+v, %v", testURL, err)
+	}
 	if err := client.Do(context.Background(), http.MethodGet, "/v1/mode", "", nil, &modeStatus); err != nil || modeStatus.ConfigMode != domain.RoutingModeDirect {
 		cancel()
 		t.Fatalf("mode GET status=%+v err=%v", modeStatus, err)
@@ -205,7 +245,7 @@ func TestCapabilityRoutesLegacyThroughUnixIPC(t *testing.T) {
 		cancel()
 		t.Fatal(err)
 	}
-	if len(group.NodeStates) != 1 || !group.NodeStates[0].Testable || group.NodeStates[0].Latest == nil || group.NodeStates[0].Latest.DelayMS != 25 {
+	if len(group.NodeStates) != 1 || !group.NodeStates[0].Testable || group.NodeStates[0].Latest == nil || group.NodeStates[0].Latest.DelayMS != 25 || group.TestURL != storedTestURL {
 		cancel()
 		t.Fatalf("unexpected group node states: %+v", group)
 	}
@@ -258,41 +298,72 @@ func TestCapabilityRoutesLegacyThroughUnixIPC(t *testing.T) {
 		cancel()
 		t.Fatalf("unexpected core status: value=%+v err=%v", coreStatus, err)
 	}
-	stream, err := client.OpenStream(context.Background(), http.MethodPost, "/v1/nodes/test", "test-integration", map[string]any{"concurrency": 1, "limit": 1})
-	if err != nil {
+	runNodeTest := func(client *ipc.Client, path, requestID string, payload map[string]any) ipc.StreamEvent {
+		t.Helper()
+		stream, err := client.OpenStream(context.Background(), http.MethodPost, path, requestID, payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stream.Close()
+		decoder := ipc.NewStreamDecoder(stream)
+		event, err := decoder.Next(context.Background())
+		if err != nil || event.Kind != "event" {
+			t.Fatalf("unexpected node event for %s: event=%+v err=%v", requestID, event, err)
+		}
+		last, err := decoder.Next(context.Background())
+		if err != nil || last.Kind != "done" {
+			t.Fatalf("unexpected terminal event for %s: event=%+v err=%v", requestID, last, err)
+		}
+		return event
+	}
+	first := runNodeTest(client, "/v1/nodes/test", "test-integration", map[string]any{"concurrency": 1, "limit": 1})
+	if !strings.Contains(string(first.Data), `"delayMs":25`) || strings.Contains(string(first.Data), `"downloadStatus"`) || strings.Contains(string(first.Data), `"downloadTestedAt"`) {
+		t.Fatalf("default batch did not report only delay: %s", first.Data)
+	}
+	if value := lastDelayURL.Load(); value != storedTestURL {
+		t.Fatalf("delay endpoint received URL %v", value)
+	}
+	singleEvent := runNodeTest(client, "/v1/nodes/test-single", "test-single-integration", map[string]any{"groupId": "GLOBAL", "nodeId": "node-a", "url": explicitTestURL})
+	if !strings.Contains(string(singleEvent.Data), `"status":"success"`) || !strings.Contains(string(singleEvent.Data), `"testedAt"`) || strings.Contains(string(singleEvent.Data), `"downloadStatus"`) || strings.Contains(string(singleEvent.Data), `"downloadTestedAt"`) {
+		t.Fatalf("default single test did not report only delay: %s", singleEvent.Data)
+	}
+	if value := lastDelayURL.Load(); value != explicitTestURL {
+		t.Fatalf("delay endpoint ignored the override URL: %v", value)
+	}
+	probeMarker := filepath.Join(probeFixture, "started")
+	if _, err := os.Stat(probeMarker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("default node tests must not launch a download probe: %v", err)
+	}
+	bothEvent := runNodeTest(client, "/v1/nodes/test", "test-both", map[string]any{"concurrency": 1, "limit": 1, "metric": "both"})
+	if !strings.Contains(string(bothEvent.Data), `"delayMs":25`) || !strings.Contains(string(bothEvent.Data), `"downloadStatus":"failed"`) || !strings.Contains(string(bothEvent.Data), `"downloadTestedAt"`) {
+		t.Fatalf("explicit both metric did not report delay and download: %s", bothEvent.Data)
+	}
+	if content, err := os.ReadFile(probeMarker); err != nil || len(content) == 0 {
+		t.Fatalf("explicit both metric did not launch a download probe: %q, %v", content, err)
+	}
+	if err := otherClient.Do(context.Background(), http.MethodGet, "/v1/groups/GLOBAL", "", nil, &group); err != nil {
 		cancel()
 		t.Fatal(err)
 	}
-	decoder := ipc.NewStreamDecoder(stream)
-	first, err := decoder.Next(context.Background())
-	if err != nil || first.Kind != "event" || !strings.Contains(string(first.Data), `"delayMs":25`) {
-		_ = stream.Close()
+	latest := group.NodeStates[0].Latest
+	if latest == nil || latest.DelayMS != 25 || latest.DownloadStatus != mihomo.NodeTestStatusFailed || latest.DownloadTestedAt.IsZero() || group.TestURL != storedTestURL {
 		cancel()
-		t.Fatalf("unexpected node event: event=%+v err=%v", first, err)
+		t.Fatalf("group refresh did not preserve results and the stored URL: %+v", latest)
 	}
-	last, err := decoder.Next(context.Background())
-	_ = stream.Close()
-	if err != nil || last.Kind != "done" {
-		cancel()
-		t.Fatalf("unexpected terminal event: event=%+v err=%v", last, err)
+	delayAt := latest.TestedAt
+	downloadEvent := runNodeTest(otherClient, "/v1/nodes/test-single", "test-download-only", map[string]any{"groupId": "GLOBAL", "nodeId": "node-a", "metric": "download"})
+	if !strings.Contains(string(downloadEvent.Data), `"status":""`) || strings.Contains(string(downloadEvent.Data), `"testedAt"`) || !strings.Contains(string(downloadEvent.Data), `"downloadTestedAt"`) {
+		t.Fatalf("unexpected download-only event: %s", downloadEvent.Data)
 	}
-	singleStream, err := client.OpenStream(context.Background(), http.MethodPost, "/v1/nodes/test-single", "test-single-integration", map[string]any{"groupId": "GLOBAL", "nodeId": "node-a"})
-	if err != nil {
+	group = GroupInfo{}
+	if err := client.Do(context.Background(), http.MethodGet, "/v1/groups/GLOBAL", "", nil, &group); err != nil {
 		cancel()
 		t.Fatal(err)
 	}
-	singleDecoder := ipc.NewStreamDecoder(singleStream)
-	singleEvent, err := singleDecoder.Next(context.Background())
-	if err != nil || singleEvent.Kind != "event" || !strings.Contains(string(singleEvent.Data), `"status":"success"`) || !strings.Contains(string(singleEvent.Data), `"testedAt"`) {
-		_ = singleStream.Close()
+	latest = group.NodeStates[0].Latest
+	if latest == nil || !latest.TestedAt.Equal(delayAt) || latest.DownloadStatus != mihomo.NodeTestStatusFailed {
 		cancel()
-		t.Fatalf("unexpected single node event: event=%+v err=%v", singleEvent, err)
-	}
-	singleDone, err := singleDecoder.Next(context.Background())
-	_ = singleStream.Close()
-	if err != nil || singleDone.Kind != "done" {
-		cancel()
-		t.Fatalf("unexpected single terminal event: event=%+v err=%v", singleDone, err)
+		t.Fatalf("download-only test updated the delay result: %+v", latest)
 	}
 	invalidStream, err := client.OpenStream(context.Background(), http.MethodPost, "/v1/nodes/test-single", "test-single-invalid", map[string]any{"groupId": "GLOBAL", "nodeId": "node-b"})
 	if err != nil {
@@ -315,11 +386,106 @@ func TestCapabilityRoutesLegacyThroughUnixIPC(t *testing.T) {
 		cancel()
 		t.Fatal(err)
 	}
-
-	cancel()
-	if err := <-done; err != nil {
+	if err := client.Do(context.Background(), http.MethodPost, "/v1/core/start", "restart-integration", map[string]string{}, &coreAction); err != nil {
+		cancel()
 		t.Fatal(err)
 	}
+	group = GroupInfo{}
+	if err := otherClient.Do(context.Background(), http.MethodGet, "/v1/groups/GLOBAL", "", nil, &group); err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	latest = group.NodeStates[0].Latest
+	if latest == nil || latest.DownloadStatus != "" || !latest.DownloadTestedAt.IsZero() {
+		cancel()
+		t.Fatalf("group refresh after core restart inherited a download result: %+v", latest)
+	}
+
+	runProbe := func(ctx context.Context) string {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(probeFixture, "enable"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			stream, err := client.OpenStream(ctx, http.MethodPost, "/v1/nodes/test", "test-probe-cleanup", map[string]any{"concurrency": 1, "metric": "download"})
+			if err == nil {
+				_ = stream.Close()
+			}
+		}()
+		dir := strings.TrimSpace(string(waitForProbeFile(t, filepath.Join(probeFixture, "dir"))))
+		if dir == "" {
+			t.Fatal("probe did not write its working directory")
+		}
+		return dir
+	}
+	releaseProbe := func() {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(probeFixture, "release"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	requestCtx, cancelRequest := context.WithCancel(context.Background())
+	defer cancelRequest()
+	probeDir := runProbe(requestCtx)
+	cancelRequest()
+	waitForProbeFile(t, filepath.Join(probeFixture, "terminated"))
+	releaseProbe()
+	waitForProbeExit(t, probeDir)
+	for _, file := range []string{"dir", "terminated", "release"} {
+		if err := os.Remove(filepath.Join(probeFixture, file)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	probeDir = runProbe(context.Background())
+	cancel()
+	waitForProbeFile(t, filepath.Join(probeFixture, "terminated"))
+	select {
+	case err := <-done:
+		t.Fatalf("daemon stopped before the probe could finish cleaning up: %v", err)
+	case <-time.After(40 * time.Millisecond):
+	}
+	releaseProbe()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("daemon did not stop after releasing the probe")
+	}
+	if _, err := os.Stat(probeDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("probe directory still exists after daemon stopped: %v", err)
+	}
+}
+
+func waitForProbeFile(t *testing.T, path string) []byte {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		value, err := os.ReadFile(path)
+		if err == nil && len(value) > 0 {
+			return value
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", path)
+	return nil
+}
+
+func waitForProbeExit(t *testing.T, dir string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("probe directory was not removed: %s", dir)
 }
 
 func availableTCPPort(t *testing.T) int {

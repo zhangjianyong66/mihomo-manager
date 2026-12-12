@@ -73,6 +73,8 @@ func (fakeServices) Update(context.Context, domain.ProfileID, domain.Subscriptio
 func (fakeServices) Diagnose(context.Context, domain.ProfileID, string) (RouteDiagnosis, error) {
 	return RouteDiagnosis{}, nil
 }
+func (fakeServices) CloseAllConnections(context.Context, string) error { return nil }
+
 func (fakeServices) Connections(context.Context, ConnectionRequest) ([]Connection, error) {
 	return nil, nil
 }

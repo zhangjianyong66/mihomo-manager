@@ -925,3 +925,112 @@
 ### Status
 
 [OK] **Completed**
+
+
+## Session 31: 节点双指标测速与列表内延迟 URL 设置
+<!-- trellis-session: v=2 fp=03ed61bc96ed72e4 -->
+
+**Date**: 2026-12-06
+**Task**: 节点双指标测速与列表内延迟 URL 设置
+**Branch**: `master`
+
+### Summary
+
+默认双项测速，隔离实例串行下载固定样本，节点列表可编辑单次或档案延迟目标，各指标独立保留最近结果。
+Topics: [.trellis/spec/backend/cli-contract.md](../../spec/backend/cli-contract.md)
+
+### Git Commits
+
+(No commits - planning session)
+
+### Status
+
+[OK] **Completed**
+
+
+## Session 32: 节点列表默认仅延迟与 Enter 保存测速地址
+<!-- trellis-session: v=2 fp=adfe2516f6e9db6e -->
+
+**Date**: 2026-12-06
+**Task**: 节点列表默认仅延迟与 Enter 保存测速地址
+**Branch**: `master`
+
+### Summary
+
+Tab 选择延迟、下载或双项，列表内 Enter 按档案持久保存地址。新客户端向 daemon 显式传递指标。
+Topics: [.trellis/spec/backend/cli-contract.md](../../spec/backend/cli-contract.md)
+
+### Git Commits
+
+(No commits - planning session)
+
+### Status
+
+[OK] **Completed**
+
+
+## Session 33: 手动断开当前 Core 全部连接
+<!-- trellis-session: v=2 fp=5f0baef2042978cd -->
+
+**Date**: 2026-12-06
+**Task**: 手动断开当前 Core 全部连接
+**Branch**: `master`
+
+### Summary
+
+CLI 直接执行，实时连接与节点列表通过 Ctrl+X 后确认；操作覆盖筛选隐藏的连接且允许应用重连。已在隔离 mihomo 实例验证两条连接断开后可以新建连接。
+Topics: [.trellis/spec/backend/route-observability.md](../../spec/backend/route-observability.md)
+
+### Git Commits
+
+(No commits - planning session)
+
+### Status
+
+[OK] **Completed**
+
+
+## Session 34: CLI 实时连接显示域名和目标 IP
+<!-- trellis-session: v=2 fp=7c49d2fd64459791 -->
+
+**Date**: 2026-12-06
+**Task**: CLI 实时连接显示域名和目标 IP
+**Branch**: `master`
+
+### Summary
+
+CLI 实时连接快照表格和 follow 文本将 host 与 destination IP 分列显示，并分别保留端口。TUI 已有对应显示，JSON/NDJSON 字段保持兼容。更新 route-observability 契约。
+Topics: [.trellis/spec/backend/route-observability.md](../../spec/backend/route-observability.md)
+
+### Git Commits
+
+(No commits - planning session)
+
+### Status
+
+[OK] **Completed**
+
+
+## Session 35: 实时连接页展示 Core 总速和单连接网速
+<!-- trellis-session: v=2 fp=9d49b8e814c2154c -->
+
+**Date**: 2026-12-12
+**Task**: 实时连接页展示 Core 总速和单连接网速
+**Branch**: `master`
+
+### Summary
+
+实时连接页显式订阅每秒网速事件。daemon 复用同一次连接快照，按实际间隔分别计算 Core 和活动连接的上下行速率。过滤不影响总速，缺少可比较计数时显示 —，原 CLI 跟随流保持兼容。
+Topics: [.trellis/spec/backend/route-observability.md](../../spec/backend/route-observability.md)
+
+### Git Commits
+
+(No commits - planning session)
+
+### Testing
+
+- [OK] 全量测试、竞态检测、go vet、Go 1.22.12 Linux/Darwin 双架构无 CGO 构建、帮助冒烟和 TUI 静态检查通过。
+
+### Status
+
+[OK] **Completed**

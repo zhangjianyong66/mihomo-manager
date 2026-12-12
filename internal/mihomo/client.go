@@ -3,6 +3,7 @@ package mihomo
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -28,9 +29,14 @@ import (
 )
 
 type Client struct {
-	paths config.Paths
-	http  *http.Client
+	paths             config.Paths
+	http              *http.Client
+	openDownloadProbe func(context.Context) (nodeDownloadProbe, error)
 }
+
+const defaultSubscriptionTransactionTimeout = 40 * time.Second
+
+var ErrSubscriptionRestoreFailed = errors.New("subscription update restore failed")
 
 type RouteRuleTarget string
 
@@ -45,7 +51,13 @@ type RouteRules struct {
 }
 
 func New(paths config.Paths) *Client {
-	return &Client{paths: paths, http: &http.Client{Timeout: 8 * time.Second}}
+	return &Client{
+		paths: paths,
+		http:  &http.Client{Timeout: 8 * time.Second},
+		openDownloadProbe: func(ctx context.Context) (nodeDownloadProbe, error) {
+			return newDownloadProbe(ctx, paths)
+		},
+	}
 }
 
 func (c *Client) ServiceStatus() string {
@@ -84,11 +96,19 @@ func (c *Client) Restart() error {
 }
 
 func (c *Client) Reload() error {
-	_, err := c.call(http.MethodPut, "/configs?force=true", bytes.NewBufferString(`{"path":"`+c.paths.ConfigFile+`"}`))
+	return c.ReloadContext(context.Background())
+}
+
+func (c *Client) ReloadContext(ctx context.Context) error {
+	_, err := c.callContext(ctx, http.MethodPut, "/configs?force=true", bytes.NewBufferString(`{"path":"`+c.paths.ConfigFile+`"}`))
 	return err
 }
 
 func (c *Client) TestConfig() error {
+	return c.TestConfigContext(context.Background())
+}
+
+func (c *Client) TestConfigContext(ctx context.Context) error {
 	if strings.TrimSpace(c.paths.MihomoBin) == "" {
 		return errors.New("MIHOMO_BIN is empty")
 	}
@@ -96,7 +116,7 @@ func (c *Client) TestConfig() error {
 	if configDir == "" {
 		configDir = filepath.Dir(c.paths.ConfigFile)
 	}
-	return exec.Command(c.paths.MihomoBin, "-t", "-d", configDir, "-f", c.paths.ConfigFile).Run()
+	return exec.CommandContext(ctx, c.paths.MihomoBin, "-t", "-d", configDir, "-f", c.paths.ConfigFile).Run()
 }
 
 func (c *Client) Proxies() (map[string]any, error) {
@@ -167,10 +187,13 @@ func (c *Client) SwitchNode(name string) error {
 }
 
 type NodeDelay struct {
-	Name     string
-	Delay    int
-	Status   NodeTestStatus
-	TestedAt time.Time
+	Name             string
+	Delay            int
+	Status           NodeTestStatus
+	TestedAt         time.Time
+	DownloadMBps     float64
+	DownloadStatus   NodeTestStatus
+	DownloadTestedAt time.Time
 }
 
 type ProxyGroup struct {
@@ -350,7 +373,11 @@ func (c *Client) CurrentNodeForTarget(target string) (string, error) {
 }
 
 func (c *Client) GroupNodes(group string) ([]string, string, error) {
-	body, err := c.call(http.MethodGet, "/proxies/"+url.PathEscape(group), nil)
+	return c.GroupNodesContext(context.Background(), group)
+}
+
+func (c *Client) GroupNodesContext(ctx context.Context, group string) ([]string, string, error) {
+	body, err := c.callContext(ctx, http.MethodGet, "/proxies/"+url.PathEscape(group), nil)
 	if err != nil {
 		return nil, "", err
 	}
@@ -366,9 +393,13 @@ func (c *Client) GroupNodes(group string) ([]string, string, error) {
 }
 
 func (c *Client) SwitchNodeInGroup(group, node string) error {
+	return c.SwitchNodeInGroupContext(context.Background(), group, node)
+}
+
+func (c *Client) SwitchNodeInGroupContext(ctx context.Context, group, node string) error {
 	payload := map[string]string{"name": node}
 	b, _ := json.Marshal(payload)
-	_, err := c.call(http.MethodPut, "/proxies/"+url.PathEscape(group), bytes.NewBuffer(b))
+	_, err := c.callContext(ctx, http.MethodPut, "/proxies/"+url.PathEscape(group), bytes.NewBuffer(b))
 	return err
 }
 
@@ -390,12 +421,12 @@ func (c *Client) TestNodesStream(concurrency, maxProbeNodes int) <-chan NodeTest
 	return c.TestNodesStreamWithStop(concurrency, maxProbeNodes, nil)
 }
 
-func (c *Client) TestNodesStreamWithStop(concurrency, maxProbeNodes int, stop <-chan struct{}) <-chan NodeTestEvent {
-	return c.testNodesStreamWithStop("", concurrency, maxProbeNodes, stop)
+func (c *Client) TestNodesStreamWithStop(concurrency, maxProbeNodes int, stop <-chan struct{}, options ...NodeTestOptions) <-chan NodeTestEvent {
+	return c.testNodesStreamWithStop("", concurrency, maxProbeNodes, stop, options)
 }
 
-func (c *Client) TestGroupNodesStreamWithStop(group string, concurrency, maxProbeNodes int, stop <-chan struct{}) <-chan NodeTestEvent {
-	return c.testNodesStreamWithStop(group, concurrency, maxProbeNodes, stop)
+func (c *Client) TestGroupNodesStreamWithStop(group string, concurrency, maxProbeNodes int, stop <-chan struct{}, options ...NodeTestOptions) <-chan NodeTestEvent {
+	return c.testNodesStreamWithStop(group, concurrency, maxProbeNodes, stop, options)
 }
 
 func isStopped(stop <-chan struct{}) bool {
@@ -437,7 +468,14 @@ func (c *Client) ReadSubscriptionURL() (string, error) {
 }
 
 type SubscriptionUpdateResult struct {
-	Warnings []string
+	Warnings            []string
+	Reloaded            bool
+	previous            []groupSelection
+	transactionDeadline time.Time
+}
+
+func (r SubscriptionUpdateResult) TransactionDeadline() time.Time {
+	return r.transactionDeadline
 }
 
 type groupSelection struct {
@@ -451,6 +489,24 @@ func (c *Client) UpdateSubscription() error {
 }
 
 func (c *Client) UpdateSubscriptionWithResult() (SubscriptionUpdateResult, error) {
+	return c.UpdateSubscriptionWithResultContext(context.Background())
+}
+
+func (c *Client) UpdateSubscriptionWithResultContext(ctx context.Context) (SubscriptionUpdateResult, error) {
+	return c.updateSubscription(ctx, nil)
+}
+
+func (c *Client) UpdateSubscriptionWithRuntimeContext(ctx context.Context, running bool) (SubscriptionUpdateResult, error) {
+	return c.updateSubscription(ctx, &running)
+}
+
+func (c *Client) updateSubscription(ctx context.Context, running *bool) (SubscriptionUpdateResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return SubscriptionUpdateResult{}, err
+	}
 	urlValue, err := c.ReadSubscriptionURL()
 	if err != nil {
 		return SubscriptionUpdateResult{}, err
@@ -467,8 +523,14 @@ func (c *Client) UpdateSubscriptionWithResult() (SubscriptionUpdateResult, error
 	if err != nil {
 		return SubscriptionUpdateResult{}, err
 	}
-	selections := c.captureManagedSelections()
-	body, err := c.downloadSubscriptionWithRetry(urlValue, 3)
+	var selections []groupSelection
+	if running == nil || *running {
+		selections, err = c.captureManagedSelectionsContext(ctx)
+		if err != nil {
+			return SubscriptionUpdateResult{}, err
+		}
+	}
+	body, err := c.downloadSubscriptionWithRetry(ctx, urlValue, 3)
 	if err != nil {
 		return SubscriptionUpdateResult{}, err
 	}
@@ -500,60 +562,91 @@ func (c *Client) UpdateSubscriptionWithResult() (SubscriptionUpdateResult, error
 	if err := ApplyRoutingPolicy(cfg, policy, c.paths); err != nil {
 		return SubscriptionUpdateResult{}, err
 	}
-	if err := c.writeValidatedConfigMap(cfg); err != nil {
+	if err := ctx.Err(); err != nil {
+		return SubscriptionUpdateResult{}, err
+	}
+	commitCtx, cancel := subscriptionCommitContext(ctx)
+	defer cancel()
+	if err := c.writeValidatedConfigMapContext(commitCtx, cfg); err != nil {
 		return SubscriptionUpdateResult{}, err
 	}
 
-	result := SubscriptionUpdateResult{Warnings: append([]string(nil), policy.Warnings...)}
-	if len(selections) == 0 {
+	commitDeadline, _ := commitCtx.Deadline()
+	result := SubscriptionUpdateResult{
+		Warnings: append([]string(nil), policy.Warnings...), previous: append([]groupSelection(nil), selections...),
+		transactionDeadline: commitDeadline,
+	}
+	shouldReload := len(selections) > 0 || running != nil && *running
+	if !shouldReload {
 		return result, nil
 	}
-	if err := c.Reload(); err != nil {
+	if err := c.ReloadContext(commitCtx); err != nil {
 		return SubscriptionUpdateResult{}, c.rollbackSubscriptionUpdate(selections, fmt.Errorf("reload updated subscription: %w", err))
 	}
+	result.Reloaded = true
 	for _, selection := range selections {
 		desired := selection.Selected
 		if !selectionExists(selection.Group, desired, proxyNames) {
 			desired = deterministicFallback(proxyNames)
 			result.Warnings = append(result.Warnings, fmt.Sprintf("组 %s 原节点 %q 已消失，已回退到 %q", selection.Group, selection.Selected, desired))
 		}
-		if err := c.SwitchNodeInGroup(selection.Group, desired); err != nil {
+		if err := c.SwitchNodeInGroupContext(commitCtx, selection.Group, desired); err != nil {
 			return SubscriptionUpdateResult{}, c.rollbackSubscriptionUpdate(selections, fmt.Errorf("restore selection for %s: %w", selection.Group, err))
 		}
 	}
 	return result, nil
 }
 
-func (c *Client) captureManagedSelections() []groupSelection {
+func (c *Client) captureManagedSelectionsContext(ctx context.Context) ([]groupSelection, error) {
 	if strings.TrimSpace(c.paths.APIAddr) == "" {
-		return nil
+		return nil, nil
 	}
 	result := make([]groupSelection, 0, 2)
 	for _, group := range []string{"GLOBAL", ProxyGroupName} {
-		_, selected, err := c.GroupNodes(group)
+		_, selected, err := c.GroupNodesContext(ctx, group)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if err == nil && selected != "" {
 			result = append(result, groupSelection{Group: group, Selected: selected})
 		}
 	}
-	return result
+	return result, nil
 }
 
 func (c *Client) rollbackSubscriptionUpdate(selections []groupSelection, cause error) error {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultSubscriptionTransactionTimeout)
+	defer cancel()
 	restoreErr := c.RestoreConfig()
 	if restoreErr == nil {
-		restoreErr = c.Reload()
+		restoreErr = c.ReloadContext(ctx)
 	}
 	if restoreErr == nil {
 		for _, selection := range selections {
-			if err := c.SwitchNodeInGroup(selection.Group, selection.Selected); err != nil {
+			if err := c.SwitchNodeInGroupContext(ctx, selection.Group, selection.Selected); err != nil {
 				restoreErr = errors.Join(restoreErr, err)
 			}
 		}
 	}
 	if restoreErr != nil {
-		return errors.Join(cause, fmt.Errorf("restore previous subscription state: %w", restoreErr))
+		return errors.Join(ErrSubscriptionRestoreFailed, cause, fmt.Errorf("restore previous subscription state: %w", restoreErr))
 	}
 	return cause
+}
+
+func (c *Client) RestoreSubscriptionUpdate(ctx context.Context, result SubscriptionUpdateResult) error {
+	if !result.Reloaded {
+		return nil
+	}
+	if err := c.ReloadContext(ctx); err != nil {
+		return errors.Join(ErrSubscriptionRestoreFailed, fmt.Errorf("reload restored subscription config: %w", err))
+	}
+	for _, selection := range result.previous {
+		if err := c.SwitchNodeInGroupContext(ctx, selection.Group, selection.Selected); err != nil {
+			return errors.Join(ErrSubscriptionRestoreFailed, fmt.Errorf("restore selection for %s: %w", selection.Group, err))
+		}
+	}
+	return nil
 }
 
 func subscriptionProxyNames(cfg map[string]any) []string {
@@ -927,7 +1020,11 @@ func truncate(s string, n int) string {
 	return s[:n] + "..."
 }
 
-func (c *Client) downloadSubscriptionWithRetry(urlValue string, attempts int) ([]byte, error) {
+func subscriptionCommitContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), defaultSubscriptionTransactionTimeout)
+}
+
+func (c *Client) downloadSubscriptionWithRetry(ctx context.Context, urlValue string, attempts int) ([]byte, error) {
 	if attempts < 1 {
 		attempts = 1
 	}
@@ -939,8 +1036,12 @@ func (c *Client) downloadSubscriptionWithRetry(urlValue string, attempts int) ([
 			Proxy: nil,
 		},
 	}
+	defer noProxyClient.CloseIdleConnections()
 	for i := 1; i <= attempts; i++ {
-		req, reqErr := http.NewRequest(http.MethodGet, urlValue, nil)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, urlValue, nil)
 		if reqErr != nil {
 			return nil, reqErr
 		}
@@ -968,7 +1069,13 @@ func (c *Client) downloadSubscriptionWithRetry(urlValue string, attempts int) ([
 			}
 		}
 		if i < attempts {
-			time.Sleep(time.Duration(i) * 500 * time.Millisecond)
+			timer := time.NewTimer(time.Duration(i) * 500 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
 		}
 	}
 	return nil, fmt.Errorf("subscription download failed after %d attempts: %w", attempts, lastErr)
@@ -1330,7 +1437,11 @@ func (c *Client) applyWhitelistPolicy(cfg map[string]any, oldDomains, domains []
 }
 
 func (c *Client) call(method, path string, body io.Reader) ([]byte, error) {
-	req, err := http.NewRequest(method, c.paths.APIAddr+path, body)
+	return c.callContext(context.Background(), method, path, body)
+}
+
+func (c *Client) callContext(ctx context.Context, method, path string, body io.Reader) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, method, c.paths.APIAddr+path, body)
 	if err != nil {
 		return nil, err
 	}
@@ -1384,10 +1495,14 @@ func (c *Client) writeConfigMap(m map[string]any) error {
 }
 
 func (c *Client) writeValidatedConfigMap(m map[string]any) error {
+	return c.writeValidatedConfigMapContext(context.Background(), m)
+}
+
+func (c *Client) writeValidatedConfigMapContext(ctx context.Context, m map[string]any) error {
 	if err := c.writeConfigMap(m); err != nil {
 		return err
 	}
-	if err := c.TestConfig(); err != nil {
+	if err := c.TestConfigContext(ctx); err != nil {
 		_ = c.RestoreConfig()
 		return err
 	}

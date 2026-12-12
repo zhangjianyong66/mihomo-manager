@@ -51,6 +51,8 @@ type CapabilityAPI interface {
 	SelectGroupNode(context.Context, string, string, string) error
 	Nodes(context.Context, string, string) ([]Node, error)
 	TestNodes(context.Context, NodeTestRequest) <-chan NodeTestEvent
+	NodeTestURL(context.Context, string) (string, error)
+	SetNodeTestURL(context.Context, string, string) error
 	Subscription(context.Context, string) (Subscription, error)
 	SetSubscription(context.Context, string, string) error
 	UpdateSubscription(context.Context, string) error
@@ -65,6 +67,7 @@ type CapabilityAPI interface {
 	ApplyRoutePreset(context.Context, string, string) error
 	DiagnoseRoute(context.Context, string, string) (RouteDiagnosis, error)
 	Connections(context.Context, ConnectionRequest) ([]Connection, error)
+	CloseAllConnections(context.Context, string) error
 	FollowConnections(context.Context, ConnectionRequest) <-chan ConnectionEvent
 	ConfigBackup(context.Context, string) error
 	ConfigRestore(context.Context, string) error
@@ -437,6 +440,22 @@ func (c *DaemonCapabilities) Nodes(ctx context.Context, profileID, groupID strin
 	return result, nil
 }
 
+func (c *DaemonCapabilities) NodeTestURL(ctx context.Context, profileID string) (string, error) {
+	var result struct {
+		URL string `json:"url"`
+	}
+	err := c.do(ctx, http.MethodGet, capabilityPath("/v1/nodes/test-url", profileID), "", nil, &result)
+	return result.URL, err
+}
+
+func (c *DaemonCapabilities) SetNodeTestURL(ctx context.Context, profileID, value string) error {
+	request := map[string]string{"profileId": profileID, "url": value}
+	var result struct {
+		URL string `json:"url"`
+	}
+	return c.do(ctx, http.MethodPut, "/v1/nodes/test-url", newRequestID("node-test-url"), request, &result)
+}
+
 func (c *DaemonCapabilities) TestNodes(ctx context.Context, request NodeTestRequest) <-chan NodeTestEvent {
 	result := make(chan NodeTestEvent, 32)
 	go func() {
@@ -447,6 +466,15 @@ func (c *DaemonCapabilities) TestNodes(ctx context.Context, request NodeTestRequ
 			path = "/v1/nodes/test-single"
 			payload = map[string]any{"profileId": request.ProfileID, "groupId": request.GroupID, "nodeId": request.NodeID}
 		}
+		if request.URL != "" {
+			payload["url"] = request.URL
+		}
+		metric := request.Metric
+		if metric == "" {
+			metric = "delay"
+		}
+		// Earlier daemons that support downloads default to both metrics.
+		payload["metric"] = metric
 		body, err := c.client.OpenStream(ctx, http.MethodPost, path, newRequestID("node-test"), payload)
 		if err != nil {
 			sendNodeTestEvent(ctx, result, NodeTestEvent{Err: c.mapError(err), Finished: true})
@@ -467,25 +495,33 @@ func (c *DaemonCapabilities) TestNodes(ctx context.Context, request NodeTestRequ
 			switch event.Kind {
 			case "event":
 				var value struct {
-					Done     int            `json:"done"`
-					Total    int            `json:"total"`
-					Name     string         `json:"name"`
-					Delay    int            `json:"delayMs"`
-					Status   NodeTestStatus `json:"status"`
-					TestedAt time.Time      `json:"testedAt"`
+					Done             int            `json:"done"`
+					Total            int            `json:"total"`
+					Name             string         `json:"name"`
+					Delay            int            `json:"delayMs"`
+					Status           NodeTestStatus `json:"status"`
+					DownloadStatus   NodeTestStatus `json:"downloadStatus"`
+					DownloadMBps     float64        `json:"downloadMBps"`
+					DownloadTestedAt time.Time      `json:"downloadTestedAt"`
+					TestedAt         time.Time      `json:"testedAt"`
 				}
 				if err := json.Unmarshal(event.Data, &value); err != nil {
 					sendNodeTestEvent(ctx, result, NodeTestEvent{Err: err, Finished: true})
 					return
 				}
 				status := value.Status
-				if status == "" {
+				if status == "" && value.DownloadStatus == "" {
 					status = NodeTestStatusFailed
 					if value.Delay > 0 {
 						status = NodeTestStatusSuccess
 					}
 				}
-				sendNodeTestEvent(ctx, result, NodeTestEvent{Done: value.Done, Total: value.Total, Result: &NodeDelay{NodeID: domain.NodeID(value.Name), Status: status, Delay: time.Duration(value.Delay) * time.Millisecond, TestedAt: value.TestedAt}})
+				measured := &NodeDelay{
+					NodeID: domain.NodeID(value.Name), Status: status,
+					Delay: time.Duration(value.Delay) * time.Millisecond, TestedAt: value.TestedAt,
+					DownloadStatus: value.DownloadStatus, DownloadMBps: value.DownloadMBps, DownloadTestedAt: value.DownloadTestedAt,
+				}
+				sendNodeTestEvent(ctx, result, NodeTestEvent{Done: value.Done, Total: value.Total, Result: measured})
 			case "done":
 				var value struct{ Done, Total int }
 				_ = json.Unmarshal(event.Data, &value)
@@ -593,6 +629,20 @@ func (c *DaemonCapabilities) Connections(ctx context.Context, request Connection
 	return result, nil
 }
 
+func (c *DaemonCapabilities) CloseAllConnections(ctx context.Context, profileID string) error {
+	request := map[string]string{"profileId": profileID}
+	var result struct {
+		Closed bool `json:"closed"`
+	}
+	if err := c.do(ctx, http.MethodPost, "/v1/connections/close-all", newRequestID("connections-close-all"), request, &result); err != nil {
+		return err
+	}
+	if !result.Closed {
+		return &Error{Code: ErrorCodeDaemonUnavailable, Message: "daemon 未确认断开连接的结果"}
+	}
+	return nil
+}
+
 func (c *DaemonCapabilities) FollowConnections(ctx context.Context, request ConnectionRequest) <-chan ConnectionEvent {
 	result := make(chan ConnectionEvent, 64)
 	go func() {
@@ -602,6 +652,9 @@ func (c *DaemonCapabilities) FollowConnections(ctx context.Context, request Conn
 			return
 		}
 		path := capabilityPath("/v1/connections/follow", request.ProfileID.String())
+		if request.IncludeTraffic {
+			path = addQuery(path, "includeTraffic", "true")
+		}
 		body, err := c.client.OpenStream(ctx, http.MethodGet, path, newRequestID("connections-follow"), nil)
 		if err != nil {
 			sendConnectionEvent(ctx, result, ConnectionEvent{Err: c.mapError(err), Finished: true})
@@ -627,12 +680,20 @@ func (c *DaemonCapabilities) FollowConnections(ctx context.Context, request Conn
 					return
 				}
 				action := ConnectionAction(value.Action)
-				if action != ConnectionActionOpen && action != ConnectionActionUpdate && action != ConnectionActionClosed {
+				next := ConnectionEvent{Seq: event.Seq, Action: action, Time: value.Time}
+				switch {
+				case action == ConnectionActionTraffic && request.IncludeTraffic && value.Traffic != nil && value.Connection == nil:
+					next.Traffic = convertConnectionTraffic(value.Traffic)
+				case (action == ConnectionActionOpen || action == ConnectionActionUpdate || action == ConnectionActionClosed) && value.Connection != nil && value.Traffic == nil:
+					connection := convertConnectionInfo(*value.Connection)
+					next.Connection = &connection
+				default:
 					sendConnectionEvent(ctx, result, ConnectionEvent{Seq: event.Seq, Err: errors.New("connection stream action is invalid"), Finished: true})
 					return
 				}
-				connection := convertConnectionInfo(value.Connection)
-				sendConnectionEvent(ctx, result, ConnectionEvent{Seq: event.Seq, Action: action, Connection: &connection, Time: value.Time})
+				if !sendConnectionEvent(ctx, result, next) {
+					return
+				}
 			case "done":
 				sendConnectionEvent(ctx, result, ConnectionEvent{Seq: event.Seq, Finished: true})
 				return
@@ -647,6 +708,14 @@ func (c *DaemonCapabilities) FollowConnections(ctx context.Context, request Conn
 		}
 	}()
 	return result
+}
+
+func convertConnectionTraffic(value *daemon.ConnectionTraffic) *ConnectionTraffic {
+	traffic := &ConnectionTraffic{Total: TrafficRate(value.Total), Connections: make(map[string]TrafficRate, len(value.Connections))}
+	for id, rate := range value.Connections {
+		traffic.Connections[id] = TrafficRate(rate)
+	}
+	return traffic
 }
 
 func convertConnectionInfo(value daemon.ConnectionInfo) Connection {
@@ -923,11 +992,15 @@ func convertGroup(value daemon.GroupInfo) Group {
 	for _, value := range value.NodeStates {
 		state := GroupNodeState{NodeID: value.NodeID, Testable: value.Testable}
 		if value.Latest != nil {
-			state.Latest = &NodeDelay{NodeID: value.NodeID, Status: NodeTestStatus(value.Latest.Status), Delay: time.Duration(value.Latest.DelayMS) * time.Millisecond, TestedAt: value.Latest.TestedAt}
+			state.Latest = &NodeDelay{
+				NodeID: value.NodeID, Status: NodeTestStatus(value.Latest.Status),
+				Delay: time.Duration(value.Latest.DelayMS) * time.Millisecond, TestedAt: value.Latest.TestedAt,
+				DownloadStatus: NodeTestStatus(value.Latest.DownloadStatus), DownloadMBps: value.Latest.DownloadMBps, DownloadTestedAt: value.Latest.DownloadTestedAt,
+			}
 		}
 		states = append(states, state)
 	}
-	return Group{ID: value.ID, Name: value.Name, Type: value.Type, SelectedNodeID: domain.NodeID(value.SelectedNode), NodeIDs: nodes, NodeStates: states}
+	return Group{ID: value.ID, Name: value.Name, Type: value.Type, SelectedNodeID: domain.NodeID(value.SelectedNode), NodeIDs: nodes, NodeStates: states, TestURL: value.TestURL}
 }
 
 func (c *DaemonCapabilities) convertModeStatus(value daemon.ModeStatus) RoutingModeStatus {

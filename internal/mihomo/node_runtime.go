@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/zhangjianyong66/mihomo-manager/internal/domain"
 )
 
 type NodeTestStatus string
@@ -19,6 +21,13 @@ type NodeTestStatus string
 const (
 	NodeTestStatusSuccess NodeTestStatus = "success"
 	NodeTestStatusFailed  NodeTestStatus = "failed"
+
+	NodeTestMetricBoth     = "both"
+	NodeTestMetricDelay    = "delay"
+	NodeTestMetricDownload = "download"
+
+	singleNodeDownloadBytes int64 = 10_000_000
+	batchNodeDownloadBytes  int64 = 1_000_000
 )
 
 var (
@@ -26,6 +35,41 @@ var (
 	ErrNodeNotInGroup  = errors.New("node is not a member of the proxy group")
 	ErrNodeNotTestable = errors.New("node is not testable")
 )
+
+type NodeTestOptions struct {
+	URL    string
+	Metric string
+}
+
+func resolveNodeTestOptions(options []NodeTestOptions) (NodeTestOptions, error) {
+	if len(options) == 0 {
+		return NodeTestOptions{URL: domain.DefaultNodeTestURL, Metric: NodeTestMetricDelay}, nil
+	}
+	if len(options) != 1 {
+		return NodeTestOptions{}, errors.New("expected one node test options value")
+	}
+	option := options[0]
+	switch option.Metric {
+	case "":
+		option.Metric = NodeTestMetricDelay
+	case NodeTestMetricBoth, NodeTestMetricDelay, NodeTestMetricDownload:
+	default:
+		return NodeTestOptions{}, errors.New("node test metric must be both, delay, or download")
+	}
+	option.URL = strings.TrimSpace(option.URL)
+	if option.URL == "" {
+		option.URL = domain.DefaultNodeTestURL
+	}
+	if err := domain.ValidateNodeTestURL(option.URL); err != nil {
+		return NodeTestOptions{}, err
+	}
+	return option, nil
+}
+
+type nodeDownloadProbe interface {
+	Measure(context.Context, string, int64) (float64, error)
+	Close()
+}
 
 type ProxyNodeState struct {
 	Name     string
@@ -76,13 +120,18 @@ func (c *Client) groupDetail(ctx context.Context, group string) (ProxyGroup, err
 	return ProxyGroup{Name: group, Type: entry.Type, Now: strings.TrimSpace(entry.Now), All: nodes, NodeStates: states}, nil
 }
 
-func (c *Client) TestNodeStreamWithStop(group, node string, stop <-chan struct{}) <-chan NodeTestEvent {
+func (c *Client) TestNodeStreamWithStop(group, node string, stop <-chan struct{}, options ...NodeTestOptions) <-chan NodeTestEvent {
 	output := make(chan NodeTestEvent, 2)
+	option, optionErr := resolveNodeTestOptions(options)
 	go func() {
 		defer close(output)
 		ctx, cancel := contextFromStop(stop)
 		defer cancel()
 
+		if optionErr != nil {
+			output <- NodeTestEvent{Err: optionErr, Finished: true}
+			return
+		}
 		node = strings.TrimSpace(node)
 		if node == "" {
 			output <- NodeTestEvent{Err: errors.New("node must not be empty"), Finished: true}
@@ -116,23 +165,23 @@ func (c *Client) TestNodeStreamWithStop(group, node string, stop <-chan struct{}
 			return
 		}
 
-		result := c.testNode(ctx, node)
-		if ctx.Err() != nil {
-			return
-		}
-		output <- NodeTestEvent{Done: 1, Total: 1, Result: &result}
-		output <- NodeTestEvent{Done: 1, Total: 1, Finished: true}
+		c.runNodeTests(ctx, output, []string{node}, 1, singleNodeDownloadBytes, option)
 	}()
 	return output
 }
 
-func (c *Client) testNodesStreamWithStop(group string, concurrency, limit int, stop <-chan struct{}) <-chan NodeTestEvent {
+func (c *Client) testNodesStreamWithStop(group string, concurrency, limit int, stop <-chan struct{}, options []NodeTestOptions) <-chan NodeTestEvent {
 	output := make(chan NodeTestEvent, 32)
+	option, optionErr := resolveNodeTestOptions(options)
 	go func() {
 		defer close(output)
 		ctx, cancel := contextFromStop(stop)
 		defer cancel()
 
+		if optionErr != nil {
+			output <- NodeTestEvent{Err: optionErr, Finished: true}
+			return
+		}
 		snapshot, err := c.proxySnapshot(ctx)
 		if err != nil {
 			if ctx.Err() == nil {
@@ -155,44 +204,40 @@ func (c *Client) testNodesStreamWithStop(group string, concurrency, limit int, s
 		if limit > 0 && len(nodes) > limit {
 			nodes = nodes[:limit]
 		}
-		total := len(nodes)
-		if total == 0 {
-			output <- NodeTestEvent{Finished: true}
-			return
-		}
-		if concurrency < 1 {
-			concurrency = 1
-		}
-		if concurrency > total {
-			concurrency = total
-		}
+		c.runNodeTests(ctx, output, nodes, concurrency, batchNodeDownloadBytes, option)
+	}()
+	return output
+}
 
+func (c *Client) runNodeTests(ctx context.Context, output chan<- NodeTestEvent, nodes []string, concurrency int, downloadBytes int64, option NodeTestOptions) {
+	if len(nodes) == 0 {
+		sendNodeTestEvent(ctx, output, NodeTestEvent{Finished: true})
+		return
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	concurrency = min(max(concurrency, 1), len(nodes))
+	delayEnabled := option.Metric != NodeTestMetricDownload
+	downloadEnabled := option.Metric != NodeTestMetricDelay
+	results := make(chan NodeDelay, concurrency)
+	var workers sync.WaitGroup
+	if delayEnabled {
 		jobs := make(chan string)
-		results := make(chan NodeDelay, concurrency)
-		var workers sync.WaitGroup
+		workers.Add(concurrency + 1)
 		for i := 0; i < concurrency; i++ {
-			workers.Add(1)
 			go func() {
 				defer workers.Done()
-				for {
+				for node := range jobs {
+					result := c.testNodeDelay(ctx, node, option.URL)
 					select {
+					case results <- result:
 					case <-ctx.Done():
 						return
-					case node, ok := <-jobs:
-						if !ok {
-							return
-						}
-						result := c.testNode(ctx, node)
-						select {
-						case results <- result:
-						case <-ctx.Done():
-							return
-						}
 					}
 				}
 			}()
 		}
 		go func() {
+			defer workers.Done()
 			defer close(jobs)
 			for _, node := range nodes {
 				select {
@@ -202,40 +247,95 @@ func (c *Client) testNodesStreamWithStop(group string, concurrency, limit int, s
 				}
 			}
 		}()
+	}
+	if downloadEnabled {
+		workers.Add(1)
 		go func() {
-			workers.Wait()
-			close(results)
+			defer workers.Done()
+			c.testNodeDownloads(ctx, nodes, downloadBytes, results)
 		}()
-
-		done := 0
-		for result := range results {
-			done++
-			copyResult := result
-			select {
-			case output <- NodeTestEvent{Done: done, Total: total, Result: &copyResult}:
-			case <-ctx.Done():
-				return
-			}
-		}
-		if ctx.Err() == nil {
-			output <- NodeTestEvent{Done: done, Total: total, Finished: true}
-		}
+	}
+	go func() {
+		workers.Wait()
+		close(results)
 	}()
-	return output
+	defer func() {
+		cancel()
+		workers.Wait()
+	}()
+
+	done := 0
+	pending := make(map[string]NodeDelay)
+	for result := range results {
+		if previous, ok := pending[result.Name]; ok {
+			delete(pending, result.Name)
+			if result.Status == "" {
+				result.Delay, result.Status, result.TestedAt = previous.Delay, previous.Status, previous.TestedAt
+			} else {
+				result.DownloadMBps, result.DownloadStatus, result.DownloadTestedAt = previous.DownloadMBps, previous.DownloadStatus, previous.DownloadTestedAt
+			}
+		} else if delayEnabled && downloadEnabled {
+			pending[result.Name] = result
+			continue
+		}
+		done++
+		if !sendNodeTestEvent(ctx, output, NodeTestEvent{Done: done, Total: len(nodes), Result: &result}) {
+			return
+		}
+	}
+	sendNodeTestEvent(ctx, output, NodeTestEvent{Done: done, Total: len(nodes), Finished: true})
 }
 
-func (c *Client) testNode(ctx context.Context, node string) NodeDelay {
+func (c *Client) testNodeDelay(ctx context.Context, node, targetURL string) NodeDelay {
 	result := NodeDelay{Name: node, Delay: -1, Status: NodeTestStatusFailed}
 	var response struct {
 		Delay int `json:"delay"`
 	}
-	path := "/proxies/" + url.PathEscape(node) + "/delay?timeout=3000&url=http://www.gstatic.com/generate_204"
+	query := url.Values{"timeout": {"3000"}, "url": {targetURL}}
+	path := "/proxies/" + url.PathEscape(node) + "/delay?" + query.Encode()
 	if err := c.callJSON(ctx, http.MethodGet, path, nil, &response); err == nil && response.Delay > 0 {
 		result.Delay = response.Delay
 		result.Status = NodeTestStatusSuccess
 	}
 	result.TestedAt = time.Now()
 	return result
+}
+
+func (c *Client) testNodeDownloads(ctx context.Context, nodes []string, size int64, results chan<- NodeDelay) {
+	probe, probeErr := c.openDownloadProbe(ctx)
+	if probeErr == nil {
+		defer probe.Close()
+	}
+	for _, node := range nodes {
+		if ctx.Err() != nil {
+			return
+		}
+		result := NodeDelay{Name: node, DownloadStatus: NodeTestStatusFailed}
+		if probeErr == nil {
+			if speed, err := probe.Measure(ctx, node, size); err == nil && speed > 0 {
+				result.DownloadMBps = speed
+				result.DownloadStatus = NodeTestStatusSuccess
+			}
+		}
+		result.DownloadTestedAt = time.Now()
+		select {
+		case results <- result:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+func sendNodeTestEvent(ctx context.Context, output chan<- NodeTestEvent, event NodeTestEvent) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	select {
+	case output <- event:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 func (c *Client) proxySnapshot(ctx context.Context) (proxyListResponse, error) {
@@ -304,7 +404,9 @@ func stringSliceContains(values []string, target string) bool {
 
 func contextFromStop(stop <-chan struct{}) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithCancel(context.Background())
-	if stop != nil {
+	if isStopped(stop) {
+		cancel()
+	} else if stop != nil {
 		go func() {
 			select {
 			case <-stop:

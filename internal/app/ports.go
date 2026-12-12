@@ -31,6 +31,7 @@ type Node struct {
 }
 
 type Group struct {
+	TestURL        string
 	ID             domain.GroupID
 	Name           string
 	Type           string
@@ -61,13 +62,18 @@ type Subscription struct {
 }
 
 type NodeDelay struct {
-	NodeID   domain.NodeID
-	Status   NodeTestStatus
-	Delay    time.Duration
-	TestedAt time.Time
+	DownloadStatus   NodeTestStatus
+	DownloadMBps     float64
+	DownloadTestedAt time.Time
+	NodeID           domain.NodeID
+	Status           NodeTestStatus
+	Delay            time.Duration
+	TestedAt         time.Time
 }
 
 type NodeTestRequest struct {
+	URL         string
+	Metric      string
 	ProfileID   domain.ProfileID
 	GroupID     domain.GroupID
 	NodeID      domain.NodeID
@@ -110,21 +116,35 @@ type Connection struct {
 }
 
 type ConnectionRequest struct {
-	ProfileID domain.ProfileID
+	ProfileID      domain.ProfileID
+	IncludeTraffic bool
+}
+
+// TrafficRate is measured in bytes per second. An absent sample differs from zero.
+type TrafficRate struct {
+	Download *float64
+	Upload   *float64
+}
+
+type ConnectionTraffic struct {
+	Total       TrafficRate
+	Connections map[string]TrafficRate
 }
 
 type ConnectionAction string
 
 const (
-	ConnectionActionOpen   ConnectionAction = "open"
-	ConnectionActionUpdate ConnectionAction = "update"
-	ConnectionActionClosed ConnectionAction = "closed"
+	ConnectionActionOpen    ConnectionAction = "open"
+	ConnectionActionUpdate  ConnectionAction = "update"
+	ConnectionActionClosed  ConnectionAction = "closed"
+	ConnectionActionTraffic ConnectionAction = "traffic"
 )
 
 type ConnectionEvent struct {
 	Seq        uint64
 	Action     ConnectionAction
 	Connection *Connection
+	Traffic    *ConnectionTraffic
 	Time       time.Time
 	Err        error
 	Finished   bool
@@ -250,6 +270,7 @@ type RouteService interface {
 }
 
 type ConnectionService interface {
+	CloseAllConnections(context.Context, string) error
 	Connections(context.Context, ConnectionRequest) ([]Connection, error)
 	FollowConnections(context.Context, ConnectionRequest) <-chan ConnectionEvent
 }

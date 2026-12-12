@@ -20,12 +20,15 @@ type fakeCapabilityAPI struct {
 	logs             []app.LogLine
 	stream           []app.NodeTestEvent
 	testRequest      app.NodeTestRequest
+	testURL          string
+	testURLProfile   string
 	selectGroup      string
 	selectNode       string
 	replaced         []byte
 	modeStatus       app.RoutingModeStatus
 	connections      []app.Connection
 	connectionEvents []app.ConnectionEvent
+	closeAllProfiles []string
 	setMode          app.SetRoutingModeRequest
 	portStatus       app.ListenerPortStatus
 	setPort          app.SetListenerPortRequest
@@ -45,6 +48,11 @@ func (f *fakeCapabilityAPI) FollowConnections(context.Context, app.ConnectionReq
 	}
 	close(result)
 	return result
+}
+
+func (f *fakeCapabilityAPI) CloseAllConnections(_ context.Context, profile string) error {
+	f.closeAllProfiles = append(f.closeAllProfiles, profile)
+	return f.err
 }
 
 func (f *fakeCapabilityAPI) ModeStatus(context.Context, string) (app.RoutingModeStatus, error) {
@@ -84,6 +92,14 @@ func (f *fakeCapabilityAPI) TestNodes(_ context.Context, request app.NodeTestReq
 	}
 	close(result)
 	return result
+}
+func (f *fakeCapabilityAPI) NodeTestURL(_ context.Context, profile string) (string, error) {
+	f.testURLProfile = profile
+	return f.testURL, f.err
+}
+func (f *fakeCapabilityAPI) SetNodeTestURL(_ context.Context, profile, url string) error {
+	f.testURLProfile, f.testURL = profile, url
+	return f.err
 }
 func (f *fakeCapabilityAPI) Subscription(context.Context, string) (app.Subscription, error) {
 	return f.subscription, f.err
@@ -206,17 +222,135 @@ func TestCapabilityCLISubscriptionRedactsURL(t *testing.T) {
 func TestCapabilityCLINodeTestNDJSON(t *testing.T) {
 	testedAt := time.Date(2026, 7, 22, 12, 0, 0, 0, time.UTC)
 	fake := &fakeCapabilityAPI{stream: []app.NodeTestEvent{
-		{Done: 1, Total: 1, Result: &app.NodeDelay{NodeID: "node-a", Status: app.NodeTestStatusSuccess, Delay: 123 * time.Millisecond, TestedAt: testedAt}},
+		{Done: 1, Total: 1, Result: &app.NodeDelay{NodeID: "node-a", Delay: 123 * time.Millisecond, TestedAt: testedAt}},
 		{Done: 1, Total: 1, Finished: true},
 	}}
 	var stdout, stderr strings.Builder
 	code := Execute(context.Background(), Dependencies{Capabilities: fake}, []string{"node", "test", "--output", "ndjson"}, nil, &stdout, &stderr)
-	if code != 0 || stderr.Len() != 0 {
+	if code != 0 || stderr.Len() != 0 || fake.testRequest.Metric != "delay" {
 		t.Fatalf("unexpected result: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
 	lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
-	if len(lines) != 2 || !strings.Contains(lines[0], `"kind":"NodeTestEvent"`) || !strings.Contains(lines[0], `"status":"success"`) || !strings.Contains(lines[0], `"testedAt":"2026-07-22T12:00:00Z"`) || !strings.Contains(lines[1], `"kind":"NodeTestComplete"`) {
+	if len(lines) != 2 || !strings.Contains(lines[0], `"kind":"NodeTestEvent"`) || !strings.Contains(lines[0], `"status":"success"`) || !strings.Contains(lines[0], `"testedAt":"2026-07-22T12:00:00Z"`) || strings.Contains(lines[0], "downloadStatus") || !strings.Contains(lines[1], `"kind":"NodeTestComplete"`) {
 		t.Fatalf("unexpected NDJSON: %q", stdout.String())
+	}
+}
+
+func TestCapabilityCLINodeTestDownloadResults(t *testing.T) {
+	testedAt := time.Date(2026, 7, 22, 12, 0, 0, 0, time.UTC)
+	downloadTestedAt := testedAt.Add(2 * time.Second)
+	const testURL = "https://example.com/delay?token=url-secret"
+	fake := &fakeCapabilityAPI{stream: []app.NodeTestEvent{
+		{Done: 1, Total: 2, Result: &app.NodeDelay{NodeID: "node-a", Status: app.NodeTestStatusFailed, DownloadStatus: app.NodeTestStatusSuccess, DownloadMBps: 12.5, TestedAt: testedAt, DownloadTestedAt: downloadTestedAt}},
+		{Done: 2, Total: 2, Result: &app.NodeDelay{NodeID: "node-b", Status: app.NodeTestStatusSuccess, Delay: 123 * time.Millisecond, DownloadStatus: app.NodeTestStatusFailed, TestedAt: testedAt}},
+		{Done: 2, Total: 2, Finished: true},
+	}}
+	for _, tc := range []struct {
+		name   string
+		args   []string
+		metric string
+		want   []string
+		absent string
+	}{
+		{"text", []string{"--metric", "both", "--url", testURL}, "both", []string{"node-a\t失败\t2026-07-22T12:00:00Z\t下载 12.50 MB/s", "node-b\t123ms\t2026-07-22T12:00:00Z\t下载失败"}, "url-secret"},
+		{"ndjson", []string{"--metric", "both", "--output", "ndjson"}, "both", []string{`"downloadMBps":12.5,"downloadStatus":"success","downloadTestedAt":"2026-07-22T12:00:02Z","nodeId":"node-a","status":"failed"`, `"downloadMBps":0,"downloadStatus":"failed","nodeId":"node-b","status":"success"`}, ""},
+		{"download-only", []string{"--metric", "download", "--output", "ndjson"}, "download", []string{`"downloadStatus":"success"`, `"downloadStatus":"failed"`}, `"delayMs"`},
+		{"delay-only", []string{"--metric", "delay", "--output", "ndjson"}, "delay", []string{`"delayMs":123`}, `"downloadStatus"`},
+		{"default", []string{"--output", "ndjson"}, "delay", []string{`"delayMs":123`}, `"downloadStatus"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr strings.Builder
+			args := append([]string{"node", "test"}, tc.args...)
+			code := Execute(context.Background(), Dependencies{Capabilities: fake}, args, nil, &stdout, &stderr)
+			if code != 0 || stderr.Len() != 0 || fake.testRequest.Metric != tc.metric {
+				t.Fatalf("exit=%d metric=%q stdout=%q stderr=%q", code, fake.testRequest.Metric, stdout.String(), stderr.String())
+			}
+			if tc.name == "text" && fake.testRequest.URL != testURL {
+				t.Fatal("temporary URL was not passed to the capability")
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(stdout.String(), want) {
+					t.Fatalf("missing %q in stdout=%q", want, stdout.String())
+				}
+			}
+			if tc.absent != "" && strings.Contains(stdout.String(), tc.absent) {
+				t.Fatalf("unexpected %q in stdout=%q", tc.absent, stdout.String())
+			}
+		})
+	}
+}
+
+func TestCapabilityCLINodeTestRejectsInvalidMetricAndURL(t *testing.T) {
+	for _, args := range [][]string{{"--metric", "all"}, {"--url", "ftp://example.com/url-secret"}} {
+		fake := &fakeCapabilityAPI{}
+		var stdout, stderr strings.Builder
+		code := Execute(context.Background(), Dependencies{Capabilities: fake}, append([]string{"node", "test"}, args...), nil, &stdout, &stderr)
+		if code != ExitInvalidArgument || fake.testRequest.Metric != "" || stdout.Len() != 0 || strings.Contains(stderr.String(), "url-secret") {
+			t.Fatalf("unexpected validation result: exit=%d request=%+v stdout=%q stderr=%q", code, fake.testRequest, stdout.String(), stderr.String())
+		}
+	}
+}
+
+func TestCapabilityCLINodeTestURL(t *testing.T) {
+	const testURL = "https://example.com/private-path?token=url-secret"
+	for _, tc := range []struct {
+		name   string
+		args   []string
+		want   string
+		hidden bool
+	}{
+		{"set", []string{testURL, "--output", "json"}, `"kind":"OperationResult"`, true},
+		{"get-table", nil, "延迟测试 URL: https://example.com/redacted", true},
+		{"get-json", []string{"--output", "json"}, `"url":"https://example.com/redacted"`, true},
+		{"get-with-secrets", []string{"--show-secrets"}, testURL, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakeCapabilityAPI{}
+			if tc.name != "set" {
+				fake.testURL = testURL
+			}
+			var stdout, stderr strings.Builder
+			args := append([]string{"node", "test-url", "--profile", "legacy-mihomo"}, tc.args...)
+			code := Execute(context.Background(), Dependencies{Capabilities: fake}, args, nil, &stdout, &stderr)
+			if code != 0 || fake.testURLProfile != "legacy-mihomo" || fake.testURL != testURL || stderr.Len() != 0 || !strings.Contains(stdout.String(), tc.want) {
+				t.Fatalf("unexpected URL result: exit=%d profile=%q stdout=%q stderr=%q", code, fake.testURLProfile, stdout.String(), stderr.String())
+			}
+			if tc.hidden && (strings.Contains(stdout.String(), "private-path") || strings.Contains(stdout.String(), "url-secret")) {
+				t.Fatalf("unexpected URL disclosure: %q", stdout.String())
+			}
+		})
+	}
+}
+
+func TestCapabilityCLINodeTestURLRejectsCredentials(t *testing.T) {
+	fake := &fakeCapabilityAPI{}
+	var stdout, stderr strings.Builder
+	code := Execute(context.Background(), Dependencies{Capabilities: fake}, []string{"node", "test-url", "https://user:password@example.com/private", "--output", "json"}, nil, &stdout, &stderr)
+	if code != ExitInvalidArgument || stdout.Len() != 0 || fake.testURL != "" || !strings.Contains(stderr.String(), `"code":"INVALID_ARGUMENT"`) || strings.Contains(stderr.String(), "password") {
+		t.Fatalf("unexpected validation result: exit=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+}
+
+func TestCapabilityCLINodeTestHelp(t *testing.T) {
+	for _, tc := range []struct {
+		command string
+		want    []string
+	}{
+		{"test", []string{"--metric", "--url", "both", `(default "delay")`}},
+		{"test-url", []string{"test-url [URL]", "--profile", "--show-secrets"}},
+	} {
+		t.Run(tc.command, func(t *testing.T) {
+			var stdout, stderr strings.Builder
+			code := Execute(context.Background(), Dependencies{Capabilities: &fakeCapabilityAPI{}}, []string{"node", tc.command, "--help"}, nil, &stdout, &stderr)
+			if code != 0 || stderr.Len() != 0 {
+				t.Fatalf("exit=%d stderr=%q", code, stderr.String())
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(stdout.String(), want) {
+					t.Fatalf("missing %q in help=%q", want, stdout.String())
+				}
+			}
+		})
 	}
 }
 
@@ -227,7 +361,7 @@ func TestCapabilityCLINodeTestSingleUsesNodeAndOptionalGroup(t *testing.T) {
 	}}
 	var stdout, stderr strings.Builder
 	code := Execute(context.Background(), Dependencies{Capabilities: fake}, []string{"node", "test", "--node", "node-a", "--group", "GLOBAL"}, nil, &stdout, &stderr)
-	if code != 0 || fake.testRequest.NodeID != "node-a" || fake.testRequest.GroupID != "GLOBAL" || !strings.Contains(stdout.String(), "失败") {
+	if code != 0 || fake.testRequest.NodeID != "node-a" || fake.testRequest.GroupID != "GLOBAL" || fake.testRequest.Metric != "delay" || !strings.Contains(stdout.String(), "失败") {
 		t.Fatalf("unexpected single test: code=%d request=%+v stdout=%q stderr=%q", code, fake.testRequest, stdout.String(), stderr.String())
 	}
 }

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"math"
 	"net"
 	"net/url"
 	"regexp"
@@ -30,6 +32,7 @@ type Capabilities interface {
 	Groups(context.Context, string) ([]app.Group, error)
 	Group(context.Context, string, string) (app.Group, error)
 	SelectGroupNode(context.Context, string, string, string) error
+	SetNodeTestURL(context.Context, string, string) error
 	TestNodes(context.Context, app.NodeTestRequest) <-chan app.NodeTestEvent
 	Subscription(context.Context, string) (app.Subscription, error)
 	SetSubscription(context.Context, string, string) error
@@ -45,6 +48,7 @@ type Capabilities interface {
 	ApplyRoutePreset(context.Context, string, string) error
 	DiagnoseRoute(context.Context, string, string) (app.RouteDiagnosis, error)
 	FollowConnections(context.Context, app.ConnectionRequest) <-chan app.ConnectionEvent
+	CloseAllConnections(context.Context, string) error
 	ConfigBackup(context.Context, string) error
 	ConfigRestore(context.Context, string) error
 	ListenerPorts(context.Context, string) (app.ListenerPortStatus, error)
@@ -78,6 +82,12 @@ var nodeCursorStyle = lipgloss.NewStyle().
 	Background(lipgloss.Color("#0B7285")).
 	Foreground(lipgloss.Color("#FFFFFF"))
 
+var (
+	connectionDownloadStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("2"))
+	connectionUploadStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("4"))
+	connectionTotalStyle    = lipgloss.NewStyle().Bold(true)
+)
+
 type Model struct {
 	client Capabilities
 	ctx    context.Context
@@ -95,65 +105,77 @@ type Model struct {
 	inputTitle string
 	inputDo    func(string) tea.Cmd
 
-	result                 string
-	err                    error
-	busy                   bool
-	returnPage             page
-	progressDone           int
-	progressTotal          int
-	liveResults            []app.NodeDelay
-	nodeResults            map[string]app.NodeDelay
-	nodeTestable           map[string]bool
-	nodeTestMode           nodeTestMode
-	nodeTestCurrent        domain.NodeID
-	nodeTestQueue          []domain.NodeID
-	switchTestDone         int
-	switchTestTotal        int
-	switchTestCancel       context.CancelFunc
-	switchTestGeneration   uint64
-	switchTestMessage      string
-	now                    func() time.Time
-	currentNodeName        string
-	currentGroupID         string
-	currentGroupName       string
-	groups                 []app.Group
-	routeRules             app.RouteRules
-	routeRuleTarget        string
-	selectedRouteRule      string
-	routeRuleSavedResult   string
-	logLines               []string
-	logRawLines            []string
-	logFilter              string
-	logRegex               *regexp.Regexp
-	logFollowCancel        context.CancelFunc
-	logScrollOffset        int
-	modeStatus             app.RoutingModeStatus
-	modeSelected           domain.RoutingMode
-	modeClose              bool
-	modeResult             string
-	modeErr                error
-	modeCancel             context.CancelFunc
-	connectionFollowCancel context.CancelFunc
-	connections            map[string]app.Connection
-	connectionClosed       []app.Connection
-	connectionLastAction   map[string]app.ConnectionAction
-	connectionScroll       int
-	connectionErr          error
-	connectionFinished     bool
-	listenerPortStatus     app.ListenerPortStatus
-	listenerPortField      string
-	listenerPortResult     string
-	proxyLayer             string
-	proxyStatus            app.ProxyConfigStatus
-	proxyTarget            string
-	proxyHost              string
-	proxyPort              int
-	daemonRestartProgress  app.DaemonRestartProgress
-	daemonRestartSeen      map[app.DaemonRestartPhase]bool
-	rulesetStatus          app.RuleSetStatus
-	rulesetErr             error
-	rulesetPhase           string
-	rulesetCancel          context.CancelFunc
+	result                     string
+	err                        error
+	busy                       bool
+	returnPage                 page
+	progressDone               int
+	progressTotal              int
+	liveResults                []app.NodeDelay
+	nodeResults                map[string]app.NodeDelay
+	nodeTestable               map[string]bool
+	nodeTestMode               nodeTestMode
+	nodeTestCurrent            domain.NodeID
+	nodeTestQueue              []app.NodeTestRequest
+	nodeTestMetric             string
+	nodeTestURL                string
+	nodeTestURLInput           textinput.Model
+	nodeTestURLError           string
+	switchTestDone             int
+	switchTestTotal            int
+	switchTestCancel           context.CancelFunc
+	switchTestGeneration       uint64
+	switchTestMessage          string
+	now                        func() time.Time
+	currentNodeName            string
+	currentGroupID             string
+	currentGroupName           string
+	groups                     []app.Group
+	routeRules                 app.RouteRules
+	routeRuleTarget            string
+	selectedRouteRule          string
+	routeRuleSavedResult       string
+	logLines                   []string
+	logRawLines                []string
+	logFilter                  string
+	logRegex                   *regexp.Regexp
+	logFollowCancel            context.CancelFunc
+	logScrollOffset            int
+	modeStatus                 app.RoutingModeStatus
+	modeSelected               domain.RoutingMode
+	modeClose                  bool
+	modeResult                 string
+	modeErr                    error
+	modeCancel                 context.CancelFunc
+	connectionFollowCancel     context.CancelFunc
+	connectionFollowGeneration uint64
+	connections                map[string]app.Connection
+	connectionTotalRate        app.TrafficRate
+	connectionRates            map[string]app.TrafficRate
+	connectionClosed           []app.Connection
+	connectionLastAction       map[string]app.ConnectionAction
+	connectionFilter           string
+	connectionScroll           int
+	connectionUnit             connectionTrafficUnit
+	connectionErr              error
+	connectionFinished         bool
+	closeConnectionsConfirm    bool
+	closeConnectionsPending    bool
+	closeConnectionsResult     string
+	listenerPortStatus         app.ListenerPortStatus
+	listenerPortField          string
+	listenerPortResult         string
+	proxyLayer                 string
+	proxyStatus                app.ProxyConfigStatus
+	proxyTarget                string
+	proxyHost                  string
+	proxyPort                  int
+	daemonRestartProgress      app.DaemonRestartProgress
+	daemonRestartSeen          map[app.DaemonRestartPhase]bool
+	rulesetStatus              app.RuleSetStatus
+	rulesetErr                 error
+	rulesetPhase               string
+	rulesetCancel              context.CancelFunc
 }
 
 type actionDoneMsg struct {
@@ -234,7 +256,20 @@ type nodeTestStartedMsg struct {
 
 type logStreamStartedMsg struct{ ch <-chan app.LogEvent }
 
-type connectionStreamStartedMsg struct{ ch <-chan app.ConnectionEvent }
+type connectionStreamStartedMsg struct {
+	ch         <-chan app.ConnectionEvent
+	generation uint64
+}
+type closeAllConnectionsDoneMsg struct{ err error }
+
+type connectionTrafficUnit uint8
+
+const (
+	connectionTrafficUnitKB connectionTrafficUnit = iota
+	connectionTrafficUnitMB
+)
+
+const connectionWideMinWidth = 134
 
 type nodeTestMsg struct {
 	ch    <-chan app.NodeTestEvent
@@ -256,9 +291,10 @@ type logEventMsg struct {
 }
 
 type connectionEventMsg struct {
-	ch    <-chan app.ConnectionEvent
-	event app.ConnectionEvent
-	ok    bool
+	ch         <-chan app.ConnectionEvent
+	event      app.ConnectionEvent
+	ok         bool
+	generation uint64
 }
 
 type daemonRestartStartedMsg struct{ ch <-chan daemonRestartEvent }
@@ -299,7 +335,7 @@ func NewWithContext(ctx context.Context, client Capabilities) Model {
 	ti.Prompt = "> "
 	ti.CharLimit = 200
 	ti.Width = 70
-	return Model{client: client, ctx: ctx, page: mainMenu, returnPage: actionMenu, input: ti, now: time.Now, mainItems: []string{"运行模式", "实时连接", "服务管理", "节点管理", "订阅管理", "域名分流", "路由诊断", "配置管理", "退出"}}
+	return Model{client: client, ctx: ctx, page: mainMenu, returnPage: actionMenu, input: ti, nodeTestURLInput: newNodeTestURLInput(), now: time.Now, mainItems: []string{"运行模式", "实时连接", "服务管理", "节点管理", "订阅管理", "域名分流", "路由诊断", "配置管理", "退出"}}
 }
 
 func (m Model) Init() tea.Cmd { return nil }
@@ -600,6 +636,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.switchTestMessage = "节点已切换"
 		return m, nil
+	case nodeTestURLSavedMsg:
+		m.busy = false
+		if msg.err != nil {
+			m.nodeTestURLError = "保存失败，请检查 daemon 状态后重试"
+			return m, nil
+		}
+		m.nodeTestURL = msg.url
+		m.closeNodeTestURLInput()
+		m.switchTestMessage = "已保存档案默认延迟 URL"
+		return m, nil
 	case nodeTestStartedMsg:
 		if msg.generation != m.switchTestGeneration || m.nodeTestMode == nodeTestIdle {
 			return m, nil
@@ -608,7 +654,21 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case logStreamStartedMsg:
 		return m, waitLogEventMsg(msg.ch)
 	case connectionStreamStartedMsg:
-		return m, waitConnectionEventMsg(msg.ch)
+		if m.actionCtx != "connections_live" || msg.generation != m.connectionFollowGeneration {
+			return m, nil
+		}
+		return m, waitConnectionEventMsg(msg.ch, msg.generation)
+	case closeAllConnectionsDoneMsg:
+		m.closeConnectionsPending = false
+		m.closeConnectionsResult = "已断开全部连接"
+		if msg.err != nil {
+			m.closeConnectionsResult = "断开全部连接失败"
+			var appErr *app.Error
+			if errors.As(msg.err, &appErr) && appErr.Message != "" {
+				m.closeConnectionsResult += " · " + appErr.Message
+			}
+		}
+		return m, nil
 	case actionDoneMsg:
 		m.busy = false
 		m.result = msg.result
@@ -667,7 +727,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.event.Err != nil {
 			message := ""
 			if !errors.Is(msg.event.Err, context.Canceled) {
-				message = "测速失败: " + msg.event.Err.Error()
+				message = "测速失败: " + redactNodeTestError(msg.event.Err)
 			}
 			m.cancelNodeTest(message)
 			return m, nil
@@ -676,11 +736,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.nodeResults == nil {
 				m.nodeResults = map[string]app.NodeDelay{}
 			}
-			result := *msg.event.Result
-			if result.TestedAt.IsZero() {
-				result.TestedAt = m.clockNow()
-			}
-			m.nodeResults[result.NodeID.String()] = result
+			m.mergeNodeTestResult(*msg.event.Result)
 		}
 		m.switchTestDone = msg.event.Done
 		m.switchTestTotal = msg.event.Total
@@ -707,29 +763,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, waitLogEventMsg(msg.ch)
 	case connectionEventMsg:
-		if m.actionCtx != "connections_live" {
+		if m.actionCtx != "connections_live" || msg.generation != m.connectionFollowGeneration {
 			return m, nil
 		}
-		if !msg.ok {
-			m.connectionFinished = true
-			m.cancelConnectionFollow()
-			return m, nil
-		}
-		if msg.event.Err != nil {
-			if !errors.Is(msg.event.Err, context.Canceled) {
+		if !msg.ok || msg.event.Err != nil || msg.event.Finished {
+			if msg.event.Err != nil && !errors.Is(msg.event.Err, context.Canceled) {
 				m.connectionErr = msg.event.Err
 			}
 			m.connectionFinished = true
 			m.cancelConnectionFollow()
 			return m, nil
 		}
-		if msg.event.Finished {
-			m.connectionFinished = true
-			m.cancelConnectionFollow()
-			return m, nil
-		}
 		m.reduceConnectionEvent(msg.event)
-		return m, waitConnectionEventMsg(msg.ch)
+		return m, waitConnectionEventMsg(msg.ch, msg.generation)
 	case tea.KeyMsg:
 		s := msg.String()
 		if m.actionCtx == "daemon_restart_progress" && m.busy {
@@ -779,7 +825,53 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.rulesetErr = context.Canceled
 				return m, nil
 			}
+			if m.actionCtx == "connections_live" {
+				m.cancelConnectionFollow()
+			}
 			return m, tea.Quit
+		}
+		if m.closeConnectionsConfirm {
+			switch s {
+			case "esc":
+				m.closeConnectionsConfirm = false
+			case "enter":
+				m.closeConnectionsConfirm = false
+				m.closeConnectionsPending = true
+				return m, closeAllConnectionsCmd(m.ctx, m.client)
+			}
+			return m, nil
+		}
+		if m.page == actionMenu &&
+			(m.actionCtx == "connections_live" || (m.actionCtx == "group_nodes" && !m.nodeTestURLInput.Focused())) {
+			if m.closeConnectionsPending && (s == "ctrl+x" || s == "enter") {
+				return m, nil
+			}
+			if s == "ctrl+x" && !m.busy {
+				m.closeConnectionsConfirm = true
+				m.closeConnectionsResult = ""
+				return m, nil
+			}
+		}
+		if m.actionCtx == "connections_live" && m.input.Focused() {
+			switch s {
+			case "esc", "tab", "enter":
+				m.input.Blur()
+				return m, nil
+			case "ctrl+u":
+				m.input.SetValue("")
+				m.connectionFilter = ""
+				m.connectionScroll = 0
+				return m, nil
+			default:
+				var cmd tea.Cmd
+				m.input, cmd = m.input.Update(msg)
+				filter := strings.TrimSpace(m.input.Value())
+				if filter != m.connectionFilter {
+					m.connectionFilter = filter
+					m.connectionScroll = 0
+				}
+				return m, cmd
+			}
 		}
 		if m.busy {
 			if s == "esc" && m.actionCtx == "ruleset" && m.rulesetCancel != nil && rulesetPhaseCancelable(m.rulesetPhase) {
@@ -801,6 +893,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.modeResult = ""
 			}
 			return m, nil
+		}
+		if m.actionCtx == "group_nodes" && m.nodeTestURLInput.Focused() {
+			return m.updateNodeTestURLInput(msg)
 		}
 		switch s {
 		case "q":
@@ -832,12 +927,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			if m.actionCtx == "connections_live" {
-				if m.connectionFollowCancel != nil {
-					m.connectionFollowCancel()
-					m.connectionFollowCancel = nil
-				}
+				m.cancelConnectionFollow()
 				m.actionCtx = ""
 				m.actionItems = nil
+				m.input.SetValue("")
+				m.input.Blur()
+				m.input.Width = 70
+				m.connectionFilter = ""
+				m.connectionScroll = 0
 				m.page = mainMenu
 				return m, nil
 			}
@@ -965,15 +1062,29 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		if m.actionCtx == "connections_live" {
+			m.clampConnectionScroll()
 			switch s {
+			case "tab", "/":
+				return m, m.input.Focus()
+			case "u":
+				if m.connectionUnit == connectionTrafficUnitKB {
+					m.connectionUnit = connectionTrafficUnitMB
+				} else {
+					m.connectionUnit = connectionTrafficUnitKB
+				}
 			case "up":
 				if m.connectionScroll > 0 {
 					m.connectionScroll--
 				}
 			case "down":
-				if m.connectionScroll < max(0, len(m.connections)-1) {
+				maxScroll := max(0, len(m.filteredConnectionIDs())-m.connectionVisibleRows())
+				if m.connectionScroll < maxScroll {
 					m.connectionScroll++
 				}
+			case "c":
+				m.input.SetValue("")
+				m.connectionFilter = ""
+				m.connectionScroll = 0
 			}
 			return m, nil
 		}
@@ -993,7 +1104,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
+		if m.actionCtx == "connections_live" {
+			m.input.Width = connectionFilterInputWidth(m.width)
+			m.clampConnectionScroll()
+		}
+		m.nodeTestURLInput.Width = nodeTestURLInputWidth(m.width)
 		return m, nil
+	}
+	if m.actionCtx == "group_nodes" && m.nodeTestURLInput.Focused() {
+		var cmd tea.Cmd
+		m.nodeTestURLInput, cmd = m.nodeTestURLInput.Update(msg)
+		return m, cmd
 	}
 	return m, nil
 }
@@ -1027,21 +1148,23 @@ func (m Model) updateMain(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, loadModeStatusCmd(ctx, m.client)
 		}
 		if choice == "实时连接" {
+			m.cancelConnectionFollow()
 			m.connections = map[string]app.Connection{}
 			m.connectionClosed = nil
 			m.connectionLastAction = map[string]app.ConnectionAction{}
+			m.connectionFilter = ""
+			m.input.SetValue("")
+			m.input.Width = connectionFilterInputWidth(m.width)
 			m.connectionScroll = 0
 			m.connectionErr = nil
 			m.connectionFinished = false
-			if m.connectionFollowCancel != nil {
-				m.connectionFollowCancel()
-			}
 			ctx, cancel := context.WithCancel(m.ctx)
 			m.connectionFollowCancel = cancel
 			m.actionCtx = "connections_live"
 			m.actionItems = nil
 			m.page = actionMenu
-			return m, startConnectionFollowCmd(ctx, m.client)
+			m.input.Focus()
+			return m, startConnectionFollowCmd(ctx, m.client, m.connectionFollowGeneration)
 		}
 		if choice == "节点管理" {
 			m.busy = true
@@ -1084,6 +1207,15 @@ func (m Model) updateAction(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.updateProxy(msg)
 	}
 	switch s {
+	case "tab", "m":
+		if m.actionCtx == "group_nodes" {
+			m.cycleNodeTestMetric()
+			return m, nil
+		}
+	case "u":
+		if m.actionCtx == "group_nodes" {
+			return m.editNodeTestURL()
+		}
 	case "a":
 		if m.actionCtx == "group_nodes" {
 			if m.testableNodeCount() == 0 {
@@ -1091,7 +1223,9 @@ func (m Model) updateAction(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			m.nodeTestQueue = nil
-			return m.startNodeTest(app.NodeTestRequest{GroupID: domain.GroupID(m.currentGroupID), Concurrency: 5, Limit: 0}, nodeTestBatch)
+			request := m.nodeTestRequest("")
+			request.Concurrency = 5
+			return m.startNodeTest(request, nodeTestBatch)
 		}
 		if m.isRouteRuleList() {
 			m.inputTitle = "新增分流规则（域名、IP 或 CIDR）"
@@ -1127,12 +1261,12 @@ func (m Model) updateAction(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 					m.switchTestMessage = "该节点已在队列中"
 					return m, nil
 				}
-				m.nodeTestQueue = append(m.nodeTestQueue, nodeID)
+				m.nodeTestQueue = append(m.nodeTestQueue, m.nodeTestRequest(nodeID))
 				m.switchTestMessage = "已加入队列: " + node
 				return m, nil
 			}
 			m.nodeTestQueue = nil
-			return m.startNodeTest(app.NodeTestRequest{GroupID: domain.GroupID(m.currentGroupID), NodeID: nodeID}, nodeTestSingle)
+			return m.startNodeTest(m.nodeTestRequest(nodeID), nodeTestSingle)
 		}
 	case "up":
 		if m.actionIndex > 0 {
@@ -1888,9 +2022,17 @@ func startLogFollowCmd(ctx context.Context, service Capabilities) tea.Cmd {
 	}
 }
 
-func startConnectionFollowCmd(ctx context.Context, service Capabilities) tea.Cmd {
+func startConnectionFollowCmd(ctx context.Context, service Capabilities, generation uint64) tea.Cmd {
 	return func() tea.Msg {
-		return connectionStreamStartedMsg{ch: service.FollowConnections(ctx, app.ConnectionRequest{})}
+		return connectionStreamStartedMsg{
+			ch: service.FollowConnections(ctx, app.ConnectionRequest{IncludeTraffic: true}), generation: generation,
+		}
+	}
+}
+
+func closeAllConnectionsCmd(ctx context.Context, service Capabilities) tea.Cmd {
+	return func() tea.Msg {
+		return closeAllConnectionsDoneMsg{err: service.CloseAllConnections(ctx, "")}
 	}
 }
 
@@ -2107,6 +2249,7 @@ func (m Model) View() string {
 		}
 		if m.actionCtx == "group_nodes" {
 			header = fmt.Sprintf("代理组: %s（当前: %s）", m.currentGroupName, strings.TrimSpace(m.currentNodeName))
+			header += "\n" + m.renderNodeTestSettings()
 		}
 		if m.isRouteRuleList() {
 			header = "域名分流 / " + routeRuleTargetLabel(m.routeRuleTarget)
@@ -2189,6 +2332,9 @@ func (m Model) View() string {
 				action += " | " + m.switchTestMessage
 			}
 			footer = navigation + "\n" + fitFooter(action, m.width)
+			if closeControls := m.renderCloseConnections(); closeControls != "" {
+				footer += "\n" + closeControls
+			}
 		} else if m.actionCtx == "group_list" {
 			footer = fmt.Sprintf("%s | ←/→ 翻页", footer)
 		} else if m.isRouteRuleList() {
@@ -2233,6 +2379,9 @@ func (m Model) pageSize() int {
 		return 12
 	}
 	n := m.height - 8
+	if m.page == actionMenu && m.actionCtx == "group_nodes" {
+		n -= m.nodeTestSettingsRows() + m.closeConnectionsRows()
+	}
 	if n < 5 {
 		n = 5
 	}
@@ -2288,10 +2437,10 @@ func waitLogEventMsg(ch <-chan app.LogEvent) tea.Cmd {
 	}
 }
 
-func waitConnectionEventMsg(ch <-chan app.ConnectionEvent) tea.Cmd {
+func waitConnectionEventMsg(ch <-chan app.ConnectionEvent, generation uint64) tea.Cmd {
 	return func() tea.Msg {
 		event, ok := <-ch
-		return connectionEventMsg{ch: ch, event: event, ok: ok}
+		return connectionEventMsg{ch: ch, event: event, ok: ok, generation: generation}
 	}
 }
 
@@ -2331,24 +2480,13 @@ func (m Model) renderSwitchNodeItem(node string) string {
 	if strings.TrimSpace(node) == strings.TrimSpace(m.currentNodeName) {
 		suffix = " ✅"
 	}
-	status := "未测速"
-	if result, ok := m.nodeResults[node]; ok {
-		age := relativeTestTime(m.clockNow(), result.TestedAt)
-		if result.Status == app.NodeTestStatusSuccess && result.Delay > 0 {
-			status = fmt.Sprintf("%dms · %s", result.Delay.Milliseconds(), age)
-		} else {
-			status = "失败 · " + age
-		}
-	}
+	statusText := m.renderNodeTestResult(m.nodeResults[node])
 	label := node + suffix
 	if m.width <= 0 {
-		return fmt.Sprintf("%s  [%s]", label, status)
+		return label + "  " + statusText
 	}
-	statusText := "[" + status + "]"
-	available := m.width - lipgloss.Width(statusText) - 6
-	if available < 1 {
-		available = 1
-	}
+	statusText = truncateDisplayWidth(statusText, max(1, m.width-7))
+	available := max(1, m.width-lipgloss.Width(statusText)-6)
 	label = truncateDisplayWidth(label, available)
 	padding := strings.Repeat(" ", max(0, available-lipgloss.Width(label)))
 	return label + padding + "  " + statusText
@@ -2452,6 +2590,9 @@ func (m Model) enterLoadedGroup(group app.Group) (tea.Model, tea.Cmd) {
 	m.actionItems = append(nodes, "返回")
 	m.actionIndex = 0
 	m.cancelNodeTest("")
+	m.nodeTestMetric = "delay"
+	m.nodeTestURL = group.TestURL
+	m.closeNodeTestURLInput()
 	m.nodeResults = map[string]app.NodeDelay{}
 	m.nodeTestable = map[string]bool{}
 	if len(group.NodeStates) == 0 {
@@ -2509,7 +2650,7 @@ func (m Model) finishNodeTestStream(message string) (tea.Model, tea.Cmd) {
 	if m.nodeTestMode == nodeTestSingle && len(m.nodeTestQueue) > 0 {
 		next := m.nodeTestQueue[0]
 		m.nodeTestQueue = m.nodeTestQueue[1:]
-		return m.startNodeTest(app.NodeTestRequest{GroupID: domain.GroupID(m.currentGroupID), NodeID: next}, nodeTestSingle)
+		return m.startNodeTest(next, nodeTestSingle)
 	}
 	if m.switchTestCancel != nil {
 		m.switchTestCancel()
@@ -2524,7 +2665,7 @@ func (m Model) finishNodeTestStream(message string) (tea.Model, tea.Cmd) {
 
 func (m Model) nodeTestQueued(nodeID domain.NodeID) bool {
 	for _, queued := range m.nodeTestQueue {
-		if queued == nodeID {
+		if queued.NodeID == nodeID {
 			return true
 		}
 	}
@@ -2681,6 +2822,11 @@ func (m *Model) rebuildLogViewFromRaw() {
 }
 
 func (m *Model) reduceConnectionEvent(event app.ConnectionEvent) {
+	if event.Action == app.ConnectionActionTraffic && event.Traffic != nil {
+		m.connectionTotalRate = event.Traffic.Total
+		m.connectionRates = maps.Clone(event.Traffic.Connections)
+		return
+	}
 	if event.Connection == nil || strings.TrimSpace(event.Connection.ID) == "" {
 		return
 	}
@@ -2698,12 +2844,14 @@ func (m *Model) reduceConnectionEvent(event app.ConnectionEvent) {
 	case app.ConnectionActionClosed:
 		delete(m.connections, id)
 		delete(m.connectionLastAction, id)
+		delete(m.connectionRates, id)
 		m.connectionClosed = append([]app.Connection{*event.Connection}, m.connectionClosed...)
 		const maxClosedNotices = 20
 		if len(m.connectionClosed) > maxClosedNotices {
 			m.connectionClosed = m.connectionClosed[:maxClosedNotices]
 		}
 	}
+	m.clampConnectionScroll()
 }
 
 func (m *Model) cancelConnectionFollow() {
@@ -2711,46 +2859,84 @@ func (m *Model) cancelConnectionFollow() {
 		m.connectionFollowCancel()
 		m.connectionFollowCancel = nil
 	}
+	m.connectionFollowGeneration++
+	m.connectionTotalRate = app.TrafficRate{}
+	m.connectionRates = nil
 }
 
 func (m Model) renderConnectionsView(title string) string {
-	ids := make([]string, 0, len(m.connections))
-	for id := range m.connections {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	visible := max(3, m.height-9)
-	if m.width < 96 {
-		visible = max(2, visible/2)
-	}
+	ids := m.filteredConnectionIDs()
+	visible := m.connectionVisibleRows()
 	maxScroll := max(0, len(ids)-visible)
 	scroll := min(max(0, m.connectionScroll), maxScroll)
 	start, end := scroll, min(len(ids), scroll+visible)
 	var body strings.Builder
-	if m.width >= 96 {
-		body.WriteString(fmt.Sprintf("%-6s %-26s %-6s %-18s %-18s %10s %10s\n", "事件", "目标", "网络", "规则", "最终节点", "上传", "下载"))
+	unit := connectionTrafficUnitLabel(m.connectionUnit)
+	if m.width >= connectionWideMinWidth {
+		const (
+			actionWidth    = 6
+			networkWidth   = 5
+			ruleWidth      = 10
+			nodeWidth      = 10
+			rateWidth      = 13
+			bytesWidth     = 11
+			separatorCount = 9
+		)
+		endpointSpace := m.width - actionWidth - networkWidth - ruleWidth - nodeWidth - 2*rateWidth - 2*bytesWidth - separatorCount
+		domainWidth := min(52, (endpointSpace+1)/2)
+		ipWidth := min(52, endpointSpace-domainWidth)
+		headers := []string{
+			padTUIDisplay("事件", actionWidth), padTUIDisplay("目标域名", domainWidth), padTUIDisplay("目标 IP", ipWidth),
+			padTUIDisplay("网络", networkWidth), padTUIDisplay("规则", ruleWidth), padTUIDisplay("最终节点", nodeWidth),
+			rightAlignConnectionCell("↓ 下载速度", rateWidth), rightAlignConnectionCell("↑ 上传速度", rateWidth),
+			padTUIDisplay("上传("+unit+")", bytesWidth), padTUIDisplay("下载("+unit+")", bytesWidth),
+		}
+		body.WriteString(strings.Join(headers, " ") + "\n")
 		for _, id := range ids[start:end] {
 			value := m.connections[id]
-			body.WriteString(fmt.Sprintf("%-6s %-26s %-6s %-18s %-18s %10s %10s\n",
-				truncateRunes(string(m.connectionLastAction[id]), 6), truncateRunes(tuiConnectionTarget(value), 26), truncateRunes(value.Network, 6),
-				truncateRunes(tuiConnectionRule(value), 18), truncateRunes(emptyTUIDash(value.FinalNode), 18), tuiFormatBytes(value.Upload), tuiFormatBytes(value.Download)))
+			rate := m.connectionRates[id]
+			row := []string{
+				padTUIDisplay(string(m.connectionLastAction[id]), actionWidth), padTUIDisplay(tuiConnectionDomain(value), domainWidth),
+				padTUIDisplay(tuiConnectionIP(value), ipWidth), padTUIDisplay(value.Network, networkWidth),
+				padTUIDisplay(tuiConnectionRule(value), ruleWidth), padTUIDisplay(emptyTUIDash(value.FinalNode), nodeWidth),
+				connectionDownloadStyle.Render(rightAlignConnectionCell(tuiFormatConnectionRate(rate.Download), rateWidth)),
+				connectionUploadStyle.Render(rightAlignConnectionCell(tuiFormatConnectionRate(rate.Upload), rateWidth)),
+				padTUIDisplay(tuiFormatConnectionBytes(value.Upload, m.connectionUnit, bytesWidth), bytesWidth),
+				padTUIDisplay(tuiFormatConnectionBytes(value.Download, m.connectionUnit, bytesWidth), bytesWidth),
+			}
+			body.WriteString(strings.Join(row, " ") + "\n")
 		}
 	} else {
 		for _, id := range ids[start:end] {
 			value := m.connections[id]
-			body.WriteString(fmt.Sprintf("%s  %s  %s\n", m.connectionLastAction[id], tuiConnectionTarget(value), emptyTUIDash(value.Network)))
-			body.WriteString(fmt.Sprintf("  %s | %s | %s/%s\n", tuiConnectionRule(value), emptyTUIDash(strings.Join(value.Chains, " -> ")), tuiFormatBytes(value.Upload), tuiFormatBytes(value.Download)))
+			lineWidth := max(1, m.width-2)
+			domainPrefix := string(m.connectionLastAction[id]) + "  域名 "
+			ipPrefix := "  目标 IP "
+			if m.width < 60 {
+				ipPrefix = "  IP "
+			}
+			body.WriteString(domainPrefix + truncateDisplayWidth(tuiConnectionDomain(value), max(1, lineWidth-lipgloss.Width(domainPrefix))) + "\n")
+			body.WriteString(ipPrefix + truncateDisplayWidth(tuiConnectionIP(value), max(1, lineWidth-lipgloss.Width(ipPrefix))) + "\n")
+			body.WriteString("  " + renderConnectionRates(m.connectionRates[id], lipgloss.NewStyle()) + "\n")
+			body.WriteString(renderConnectionDetails(value, m.connectionUnit, lineWidth) + "\n")
 		}
 	}
 	if len(ids) == 0 {
-		body.WriteString("(暂无活动连接)\n")
+		if len(m.connections) == 0 {
+			body.WriteString("(暂无活动连接)\n")
+		} else {
+			body.WriteString("(没有匹配的活动连接)\n")
+		}
 	}
 	if len(m.connectionClosed) > 0 {
-		body.WriteString(fmt.Sprintf("\n最近关闭：%s", tuiConnectionTarget(m.connectionClosed[0])))
+		closed := "最近关闭：" + tuiConnectionTarget(m.connectionClosed[0])
 		if len(m.connectionClosed) > 1 {
-			body.WriteString(fmt.Sprintf(" 等 %d 条", len(m.connectionClosed)))
+			closed += fmt.Sprintf(" 等 %d 条", len(m.connectionClosed))
 		}
-		body.WriteString("\n")
+		if m.width > 0 {
+			closed = truncateDisplayWidth(closed, max(1, m.width-2))
+		}
+		body.WriteString("\n" + closed + "\n")
 	}
 	state := "实时刷新"
 	if m.connectionErr != nil {
@@ -2758,8 +2944,129 @@ func (m Model) renderConnectionsView(title string) string {
 	} else if m.connectionFinished {
 		state = "连接流已结束"
 	}
-	footer := fitFooter(fmt.Sprintf("↑/↓ 滚动  Esc 返回  Ctrl+C 退出 | 活动 %d | %s", len(ids), state), m.width)
-	return fmt.Sprintf("%s\n\n实时连接\n%s\n%s", title, body.String(), footer)
+	filterInput := m.input
+	filterInput.Placeholder = "输入过滤词"
+	filterInput.Width = connectionFilterInputWidth(m.width)
+	filterLine := fmt.Sprintf("过滤  %s", filterInput.View())
+	controls := "u累计单位(" + unit + ") ↑/↓滚动 /过滤 c清除 Esc返回 Ctrl+C退出"
+	if m.input.Focused() {
+		controls = "输入过滤 Enter/Esc列表 Ctrl+U清空  累计" + unit
+	}
+	footerText := fmt.Sprintf("%s | 匹配 %d/%d | %s", controls, len(ids), len(m.connections), state)
+	if m.connectionFinished {
+		footerText = fmt.Sprintf("%s | 匹配 %d/%d | %s", state, len(ids), len(m.connections), controls)
+	}
+	footer := fitFooter(footerText, m.width)
+	footer += "\n" + m.renderCloseConnections()
+	total := connectionTotalStyle.Render("Core 总速") + "  " + renderConnectionRates(m.connectionTotalRate, connectionTotalStyle)
+	return fmt.Sprintf("%s\n\n实时连接\n%s\n%s\n%s\n%s", title, total, filterLine, body.String(), footer)
+}
+
+func rightAlignConnectionCell(value string, width int) string {
+	return strings.Repeat(" ", max(0, width-lipgloss.Width(value))) + value
+}
+
+func renderConnectionRates(rate app.TrafficRate, style lipgloss.Style) string {
+	download := connectionDownloadStyle.Inherit(style).Render("↓ " + tuiFormatConnectionRate(rate.Download))
+	upload := connectionUploadStyle.Inherit(style).Render("↑ " + tuiFormatConnectionRate(rate.Upload))
+	return download + "  " + upload
+}
+
+func renderConnectionDetails(value app.Connection, unit connectionTrafficUnit, width int) string {
+	const (
+		separator     = " | "
+		indent        = "  "
+		uploadLabel   = "累计 ↑ "
+		downloadLabel = " ↓ "
+	)
+	detailsWidth := width - len(indent) - 2*len(separator)
+	countWidth := max(10, (detailsWidth-lipgloss.Width(uploadLabel+downloadLabel)-2)/2)
+	counts := uploadLabel + tuiFormatConnectionBytes(value.Upload, unit, countWidth) +
+		downloadLabel + tuiFormatConnectionBytes(value.Download, unit, countWidth)
+	remaining := detailsWidth - lipgloss.Width(counts)
+	rule := tuiConnectionRule(value)
+	chain := emptyTUIDash(strings.Join(value.Chains, " -> "))
+	// A short field leaves more room for the other.
+	ruleWidth := min(lipgloss.Width(rule), max(remaining/2, remaining-lipgloss.Width(chain)))
+	details := indent + truncateDisplayWidth(rule, ruleWidth) + separator +
+		truncateDisplayWidth(chain, remaining-ruleWidth) + separator + counts
+	return truncateDisplayWidth(details, width)
+}
+
+func (m Model) renderCloseConnections() string {
+	switch {
+	case m.closeConnectionsConfirm:
+		warning := "将断开当前 Core 的全部连接，包括被筛选隐藏的连接。应用可能自动重连。"
+		return wrapDisplayText(warning, m.width-2) + "\n" + wrapDisplayText("Enter 确认断开  Esc 取消", m.width-2)
+	case m.closeConnectionsPending:
+		return wrapDisplayText("正在断开全部连接…", m.width-2)
+	}
+	controls := "Ctrl+X 断开全部连接"
+	if m.actionCtx == "group_nodes" && m.nodeTestURLInput.Focused() {
+		controls = ""
+	}
+	if m.closeConnectionsResult != "" {
+		if controls != "" {
+			controls += "\n"
+		}
+		controls += wrapDisplayText(m.closeConnectionsResult, m.width-2)
+	}
+	return controls
+}
+
+func (m Model) closeConnectionsRows() int {
+	controls := m.renderCloseConnections()
+	if controls == "" {
+		return 0
+	}
+	return strings.Count(controls, "\n") + 1
+}
+
+func (m Model) filteredConnectionIDs() []string {
+	filter := strings.TrimSpace(m.connectionFilter)
+	ids := make([]string, 0, len(m.connections))
+	for id, connection := range m.connections {
+		if filter != "" && !tuiConnectionMatchesFilter(filter, connection, m.connectionLastAction[id]) {
+			continue
+		}
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+func tuiConnectionMatchesFilter(filter string, connection app.Connection, action app.ConnectionAction) bool {
+	filter = strings.ToLower(strings.TrimSpace(filter))
+	searchText := strings.Join([]string{
+		string(action), tuiConnectionTarget(connection), connection.Host, connection.DestinationIP,
+		strconv.Itoa(connection.DestinationPort), connection.Network, connection.Rule, tuiConnectionRule(connection),
+		connection.RulePayload, strings.Join(connection.Chains, " "), connection.FinalNode,
+	}, " ")
+	return strings.Contains(strings.ToLower(searchText), filter)
+}
+
+func (m Model) connectionVisibleRows() int {
+	// The title, two blank lines, page name, total, filter, and footer take seven rows.
+	available := m.height - 7 - m.closeConnectionsRows()
+	if len(m.connectionClosed) > 0 {
+		available -= 2
+	}
+	if m.width >= connectionWideMinWidth {
+		return max(1, available-1) // Reserve the column headers.
+	}
+	return max(1, available/4)
+}
+
+func connectionFilterInputWidth(width int) int {
+	return max(8, min(70, width-12))
+}
+
+func (m *Model) clampConnectionScroll() {
+	if m.connectionScroll == 0 {
+		return
+	}
+	maxScroll := max(0, len(m.filteredConnectionIDs())-m.connectionVisibleRows())
+	m.connectionScroll = min(max(0, m.connectionScroll), maxScroll)
 }
 
 func tuiConnectionTarget(value app.Connection) string {
@@ -2776,6 +3083,30 @@ func tuiConnectionTarget(value app.Connection) string {
 	return net.JoinHostPort(host, strconv.Itoa(value.DestinationPort))
 }
 
+func tuiConnectionDomain(value app.Connection) string {
+	return tuiConnectionEndpoint(value.Host, value.DestinationPort)
+}
+
+func tuiConnectionIP(value app.Connection) string {
+	return emptyTUIDash(strings.TrimSpace(value.DestinationIP))
+}
+
+func tuiConnectionEndpoint(host string, port int) string {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return "-"
+	}
+	if port <= 0 {
+		return host
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port))
+}
+
+func padTUIDisplay(value string, width int) string {
+	value = truncateDisplayWidth(value, width)
+	return value + strings.Repeat(" ", max(0, width-lipgloss.Width(value)))
+}
+
 func tuiConnectionRule(value app.Connection) string {
 	rule := strings.TrimSpace(value.Rule)
 	if value.RulePayload != "" {
@@ -2784,17 +3115,47 @@ func tuiConnectionRule(value app.Connection) string {
 	return emptyTUIDash(rule)
 }
 
-func tuiFormatBytes(value int64) string {
-	if value < 1024 {
-		return fmt.Sprintf("%dB", value)
+func connectionTrafficUnitLabel(unit connectionTrafficUnit) string {
+	if unit == connectionTrafficUnitMB {
+		return "MB"
 	}
-	if value < 1024*1024 {
-		return fmt.Sprintf("%.1fK", float64(value)/1024)
+	return "KB"
+}
+
+func tuiFormatConnectionBytes(value int64, unit connectionTrafficUnit, width int) string {
+	divisor := 1024.0
+	if unit == connectionTrafficUnitMB {
+		divisor *= 1024
 	}
-	if value < 1024*1024*1024 {
-		return fmt.Sprintf("%.1fM", float64(value)/(1024*1024))
+	amount := float64(value) / divisor
+	label := connectionTrafficUnitLabel(unit)
+	formatted := fmt.Sprintf("%.1f %s", amount, label)
+	if len(formatted) > width {
+		return fmt.Sprintf("%.1e %s", amount, label)
 	}
-	return fmt.Sprintf("%.1fG", float64(value)/(1024*1024*1024))
+	return formatted
+}
+
+func tuiFormatConnectionRate(rate *float64) string {
+	if rate == nil || *rate < 0 || math.IsNaN(*rate) || math.IsInf(*rate, 0) {
+		return "—"
+	}
+	if *rate == 0 {
+		return "0 B/s"
+	}
+	units := [...]string{"B/s", "KB/s", "MB/s", "GB/s"}
+	value, unit := *rate, 0
+	for value >= 1024 && unit < len(units)-1 {
+		value /= 1024
+		unit++
+	}
+	number := fmt.Sprintf("%.2f", value)
+	if unit == 0 {
+		number = strings.TrimRight(strings.TrimRight(number, "0"), ".")
+	} else if value >= 100000 {
+		number = fmt.Sprintf("%.1e", value)
+	}
+	return number + " " + units[unit]
 }
 
 func truncateRunes(value string, width int) string {

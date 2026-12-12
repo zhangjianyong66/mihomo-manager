@@ -108,6 +108,8 @@ mm config port set mixed-port 7890
 mm group list
 mm node test --group GLOBAL --output ndjson
 mm node test --node node-a --group GLOBAL
+mm node test-url https://example.org/
+mm node test --node node-a --metric delay --url https://example.org/status
 mm subscription show
 mm route whitelist list
 ```
@@ -134,9 +136,9 @@ mm daemon --help
 
 - `core status|start|stop|restart|reload|logs`
 - `config validate|backup|restore|edit|ports`、`config port set <field> <port>`
-- `group list|show|select`、`node list|select|test`
+- `group list|show|select`、`node list|select|test|test-url`
 - legacy `subscription show|set|update`
-- legacy `route whitelist list|add|edit|remove`、`route preset cn`、`route diagnose`、`route connections [--follow]`
+- legacy `route whitelist list|add|edit|remove`、`route preset cn`、`route diagnose`、`route connections [--follow]`、`route connections close-all`
 
 ## 快捷键
 
@@ -145,15 +147,20 @@ mm daemon --help
 - `Esc`：返回。
 - 节点列表中 `t`：空闲时测试光标所在节点；单测进行中把光标节点加入串行队列；批量测速中切换为该节点单测。
 - 节点列表中 `a`：立即测试当前代理组全部可测速节点；已有单测队列或批量测速会被取消并重新开始批测。
+- 节点列表中按 `u` 直接编辑延迟测试 URL。按 `Enter` 保存为当前档案的默认地址，后续单测、批测及重新打开列表时都会使用；按 `Esc` 放弃编辑。
+- 节点列表默认仅测延迟。按 `Tab` 在「仅延迟 → 仅下载 → 延迟和下载」间循环，再按 `t` 单测或 `a` 批测。CLI 对应参数为 `--metric delay|download|both`，默认 `delay`。
 - 节点测速中 `Esc`：取消测速并停留在列表；空闲时再次按下才返回。
+- 在“实时连接”或“节点列表”按 `Ctrl+X`，再按 `Enter` 断开当前 mihomo Core 的全部活动连接，按 `Esc` 取消。此操作也会断开筛选隐藏的连接。应用可以立即重连。
+- 在“实时连接”列表按 `u` 切换累计流量的 KB 和 MB 单位。实时网速按数值自动换算为 B/s、KB/s、MB/s 或 GB/s。
 - “重启全部”确认页中 `Enter`：开始组合重启；执行后 `Esc`、`q`、`Ctrl+C` 不会中途取消。
 - `q`：在主菜单退出。
 
 ## 功能
 
 - 服务管理：状态、启动、停止、只重启 Core、组合重启 daemon 与 Core、重载、配置测试、日志。
-- 实时连接：展示 mihomo 返回的目标、网络、命中规则、完整 chains、最终节点和累计流量；离开页面会停止 producer。
-- 节点管理：进入节点列表时显示 mihomo 运行时的最新历史测速结果，不自动测速；连续单测按入队顺序串行执行，单节点或批量测速只更新结果，按 `Enter` 才切换节点。
+- “实时连接”每秒显示 Core 总网速和各连接的下载（↓）、上传（↑）速度，并保留目标、网络、命中规则、代理链、最终节点和累计流量。过滤只影响列表，页顶总速包含经过 Core 的全部流量，包括两次刷新之间已结束的短连接。等待采样或数据不可用时显示 `—`，确认空闲后显示 `0 B/s`。离开页面即停止采样。
+- 节点管理：进入列表时展示最近的延迟（ms）和下载速度（MB/s）。延迟默认探测 `http://www.gstatic.com/generate_204`，可用 `mm node test-url [URL]` 查看或保存当前档案的默认地址，用 `mm node test --url <URL>` 临时覆盖。同一批次共用一个延迟目标。
+- 下载测速使用隔离的 mihomo 实例，通过待测节点从 Cloudflare 下载固定样本并计算平均速度。单测为 10 MB，批测为每节点 1 MB，批内串行下载。两项结果独立显示。
 - 订阅管理：保存、查看和更新订阅。
 - 白名单：添加、删除和查看直连域名。
 - 配置管理：查看和逐项修改监听端口、备份、恢复、编辑及应用分流规则。

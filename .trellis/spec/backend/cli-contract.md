@@ -213,22 +213,25 @@ return m, func() tea.Msg {
 
 ### 1. Scope / Trigger
 
-修改节点组 DTO、`mm node test`、`/v1/nodes/test*` 或 TUI 节点列表时适用。目标是让节点列表只读取 mihomo 运行时 history，测速必须由用户显式触发，并保证单测不会退化成整组测速。
+修改节点组 DTO、`mm node test`、`/v1/nodes/test*` 或 TUI 节点列表时适用。节点列表只读取已有结果，测速由用户显式触发，单测只针对选定节点。
 
 ### 2. Signatures
 
 ```text
 mm node test [--group <group>] [--concurrency 5] [--limit 120]
 mm node test --node <node> [--group <group>]
+mm node test [--metric both|delay|download] [--url <HTTP(S)-URL>]
+mm node test-url [URL] [--profile <id>]
 POST /v1/nodes/test
 POST /v1/nodes/test-single
+GET/PUT /v1/nodes/test-url
 ```
 
 `app.NodeTestRequest` 以 `NodeID` 区分单测与批测；`Group.NodeStates` 按节点 ID 提供 `testable` 和可选的最新 `status/delay/testedAt`。旧 `nodes: []string` 字段保持不变。
 
 ### 3. Contracts
 
-- TUI 进入节点列表只调用 group 查询并展示最新 history，不产生 `/delay` 请求；无 history 显示“未测速”。
+- TUI 进入节点列表只查询 group，展示各指标最近的结果。列表内 `u` 编辑延迟 URL，Enter 按档案持久保存，Esc 放弃编辑；`Tab` 按仅延迟、仅下载、双项循环切换，下一次单测或批测使用所选指标。CLI 和 daemon 缺省仅测延迟，客户端在请求中显式发送所选指标。
 - TUI 空闲时使用 `t` 测试光标节点；单测进行中再次按 `t` 会把其他节点加入有序去重的串行队列，当前节点继续执行，且 `t` 不自动移动光标。批测固定低并发且 `limit=0` 表示不截断。
 - TUI 任意测速状态按 `a` 都清空单测队列、取消当前 generation 并立即重启整组批测；批测中按 `t` 则取消批测并立即单测光标节点。批测启动时必须用已加载的 `Group.NodeStates[].Testable` 立即初始化 `0/N`，首个结果到达后再以 stream 的 `done/total` 为准；不得在已知存在可测节点时等待首个探测完成并显示 `0/0`。活动状态必须即时显示模式、当前节点或进度、待测数及按键反馈。
 - 测速只更新结果，不自动切换节点；Enter 选择成功后不得清空 history 或启动测速。
@@ -236,7 +239,9 @@ POST /v1/nodes/test-single
 - 单节点失败/超时作为节点结果继续队列；系统性 stream 错误停止并清空队列，channel 异常关闭按当前单测结束处理并继续队首下一项。
 - 单测固定走 `/v1/nodes/test-single`，不得把 `nodeId` 仅加到旧批量 body；指定 group 时在请求 `/delay` 前验证成员关系和 leaf 可测速性。
 - NDJSON event 保留 `done/total/name/delayMs`，追加 `status=success|failed` 与 RFC3339Nano `testedAt`；旧响应缺字段时按正 delay 推导 success，不伪造测试时间。
-- history 归 mihomo 运行时所有，不写 SQLite，也不承诺跨 core 重启保留。
+- 延迟测试使用活动 core 的命名节点 delay API，默认目标为 `http://www.gstatic.com/generate_204`。单次目标优先于按档案保存在 settings 的默认值；一批节点共用同一目标。
+- 下载测试通过独立 mihomo 实例的专用选择器发送 HTTPS GET 到 Cloudflare `/__down`。单测取 10,000,000 字节，批测每节点取 1,000,000 字节；批内串行下载，完整收到样本后以十进制 MB/s 计算速度。
+- 事件和组内节点最近结果支持 `downloadStatus/downloadMBps/downloadTestedAt`。仅记录实际测试的指标，单项失败独立显示。daemon 内存缓存每个节点最近结果，结合 core 的延迟 history 刷新列表；测速结果不写 SQLite。
 
 ### 4. Validation & Error Matrix
 

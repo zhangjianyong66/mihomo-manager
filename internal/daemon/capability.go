@@ -36,6 +36,8 @@ type CapabilityStore interface {
 	GetProfile(context.Context, domain.ProfileID) (domain.Profile, error)
 	ListProfiles(context.Context) ([]domain.Profile, error)
 	ListLegacyMigrations(context.Context) ([]domain.LegacyMigration, error)
+	GetSetting(context.Context, *domain.ProfileID, string) (domain.Setting, error)
+	SetSetting(context.Context, domain.Setting) error
 }
 
 type GroupInfo struct {
@@ -45,6 +47,7 @@ type GroupInfo struct {
 	SelectedNode string          `json:"selectedNode"`
 	Nodes        []string        `json:"nodes"`
 	NodeStates   []NodeStateInfo `json:"nodeStates,omitempty"`
+	TestURL      string          `json:"testUrl"`
 }
 
 type NodeStateInfo struct {
@@ -54,9 +57,12 @@ type NodeStateInfo struct {
 }
 
 type NodeTestResultInfo struct {
-	Status   mihomo.NodeTestStatus `json:"status"`
-	DelayMS  int                   `json:"delayMs"`
-	TestedAt time.Time             `json:"testedAt"`
+	Status           mihomo.NodeTestStatus `json:"status"`
+	DelayMS          int                   `json:"delayMs"`
+	TestedAt         time.Time             `json:"testedAt"`
+	DownloadStatus   mihomo.NodeTestStatus `json:"downloadStatus,omitempty"`
+	DownloadMBps     float64               `json:"downloadMBps,omitempty"`
+	DownloadTestedAt time.Time             `json:"downloadTestedAt"`
 }
 
 type NodeInfo struct {
@@ -150,6 +156,7 @@ type CapabilityService struct {
 	managerPaths           config.ManagerPaths
 	gnomeConfigurator      gnomeProxyConfigurator
 	bashConfigurator       bashProxyConfigurator
+	nodeTests              nodeTestCache
 }
 
 func (s *CapabilityService) RuleSetStatus(ctx context.Context, _ string) (ruleset.Status, error) {
@@ -503,40 +510,45 @@ func NewCapabilityService(store CapabilityStore, manager *CoreManager, compatibi
 }
 
 func (s *CapabilityService) profile(ctx context.Context, id string) (domain.Profile, domain.RestorePointID, error) {
+	profile, migration, err := s.profileWithMigration(ctx, id)
+	return profile, migration.ID, err
+}
+
+func (s *CapabilityService) profileWithMigration(ctx context.Context, id string) (domain.Profile, domain.LegacyMigration, error) {
 	if s == nil || s.store == nil || s.legacy == nil {
-		return domain.Profile{}, "", errors.New("capability service is not configured")
+		return domain.Profile{}, domain.LegacyMigration{}, errors.New("capability service is not configured")
 	}
 	profileID := domain.ProfileID(strings.TrimSpace(id))
 	if profileID == "" {
 		active, ok, err := s.store.ActiveProfileID(ctx)
 		if err != nil {
-			return domain.Profile{}, "", err
+			return domain.Profile{}, domain.LegacyMigration{}, err
 		}
 		if !ok {
-			return domain.Profile{}, "", fmt.Errorf("active profile: %w", ErrCapabilityNotFound)
+			return domain.Profile{}, domain.LegacyMigration{}, fmt.Errorf("active profile: %w", ErrCapabilityNotFound)
 		}
 		profileID = active
 	}
 	if err := profileID.Validate(); err != nil {
-		return domain.Profile{}, "", err
+		return domain.Profile{}, domain.LegacyMigration{}, err
 	}
 	profile, err := s.store.GetProfile(ctx, profileID)
 	if err != nil {
-		return domain.Profile{}, "", err
+		return domain.Profile{}, domain.LegacyMigration{}, err
 	}
 	if profile.Mode != domain.ProfileModeLegacy {
-		return domain.Profile{}, "", fmt.Errorf("profile %s: %w", profile.ID, ErrCapabilityUnsupported)
+		return domain.Profile{}, domain.LegacyMigration{}, fmt.Errorf("profile %s: %w", profile.ID, ErrCapabilityUnsupported)
 	}
 	migrations, err := s.store.ListLegacyMigrations(ctx)
 	if err != nil {
-		return domain.Profile{}, "", err
+		return domain.Profile{}, domain.LegacyMigration{}, err
 	}
 	for _, migration := range migrations {
 		if migration.ProfileID == profile.ID && migration.State == domain.LegacyMigrationStateSucceeded {
-			return profile, migration.ID, nil
+			return profile, migration, nil
 		}
 	}
-	return domain.Profile{}, "", fmt.Errorf("profile %s migration: %w", profile.ID, ErrCapabilityNotFound)
+	return domain.Profile{}, domain.LegacyMigration{}, fmt.Errorf("profile %s migration: %w", profile.ID, ErrCapabilityNotFound)
 }
 
 var (
@@ -736,7 +748,11 @@ func (s *CapabilityService) ValidateConfig(ctx context.Context, profileID string
 }
 
 func (s *CapabilityService) Groups(ctx context.Context, profileID string) ([]GroupInfo, error) {
-	_, restorePoint, err := s.profile(ctx, profileID)
+	profile, restorePoint, err := s.profile(ctx, profileID)
+	if err != nil {
+		return nil, err
+	}
+	testURL, err := s.nodeTestURL(ctx, profile.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -746,29 +762,38 @@ func (s *CapabilityService) Groups(ctx context.Context, profileID string) ([]Gro
 	}
 	result := make([]GroupInfo, 0, len(groups))
 	for _, group := range groups {
-		result = append(result, GroupInfo{ID: domain.GroupID(group.Name), Name: group.Name, Type: group.Type, SelectedNode: group.Now, Nodes: group.All})
+		result = append(result, GroupInfo{ID: domain.GroupID(group.Name), Name: group.Name, Type: group.Type, SelectedNode: group.Now, Nodes: group.All, TestURL: testURL})
 	}
 	return result, nil
 }
 
 func (s *CapabilityService) Group(ctx context.Context, profileID, groupID string) (GroupInfo, error) {
-	_, restorePoint, err := s.profile(ctx, profileID)
+	profile, migration, err := s.profileWithMigration(ctx, profileID)
 	if err != nil {
 		return GroupInfo{}, err
 	}
-	group, err := s.legacy.GroupDetail(ctx, restorePoint, groupID)
+	testURL, err := s.nodeTestURL(ctx, profile.ID)
 	if err != nil {
 		return GroupInfo{}, err
 	}
+	scope := s.nodeTestScope(profile, migration)
+	group, err := s.legacy.GroupDetail(ctx, migration.ID, groupID)
+	if err != nil {
+		return GroupInfo{}, err
+	}
+	current := s.nodeTestScopeCurrent(scope, profile.ConfigPath)
 	states := make([]NodeStateInfo, 0, len(group.NodeStates))
 	for _, state := range group.NodeStates {
 		item := NodeStateInfo{NodeID: domain.NodeID(state.Name), Testable: state.Testable}
 		if state.Latest != nil {
 			item.Latest = &NodeTestResultInfo{Status: state.Latest.Status, DelayMS: state.Latest.Delay, TestedAt: state.Latest.TestedAt}
 		}
+		if current && state.Testable {
+			item.Latest = s.nodeTests.latest(scope, item.NodeID, item.Latest)
+		}
 		states = append(states, item)
 	}
-	return GroupInfo{ID: domain.GroupID(group.Name), Name: group.Name, Type: group.Type, SelectedNode: group.Now, Nodes: group.All, NodeStates: states}, nil
+	return GroupInfo{ID: domain.GroupID(group.Name), Name: group.Name, Type: group.Type, SelectedNode: group.Now, Nodes: group.All, NodeStates: states, TestURL: testURL}, nil
 }
 
 func (s *CapabilityService) SelectGroupNode(ctx context.Context, profileID, groupID, nodeID string) error {
@@ -800,22 +825,6 @@ func (s *CapabilityService) Nodes(ctx context.Context, profileID, groupID string
 	return result, nil
 }
 
-func (s *CapabilityService) TestNodes(ctx context.Context, profileID, groupID string, concurrency, limit int) (<-chan mihomo.NodeTestEvent, error) {
-	_, restorePoint, err := s.profile(ctx, profileID)
-	if err != nil {
-		return nil, err
-	}
-	return s.legacy.TestNodes(ctx, restorePoint, groupID, concurrency, limit)
-}
-
-func (s *CapabilityService) TestNode(ctx context.Context, profileID, groupID, nodeID string) (<-chan mihomo.NodeTestEvent, error) {
-	_, restorePoint, err := s.profile(ctx, profileID)
-	if err != nil {
-		return nil, err
-	}
-	return s.legacy.TestNode(ctx, restorePoint, groupID, nodeID)
-}
-
 func (s *CapabilityService) Subscription(ctx context.Context, profileID string) (SubscriptionInfo, error) {
 	_, restorePoint, err := s.profile(ctx, profileID)
 	if err != nil {
@@ -837,7 +846,7 @@ func (s *CapabilityService) SetSubscription(ctx context.Context, profileID, valu
 }
 
 func (s *CapabilityService) UpdateSubscription(ctx context.Context, profileID string) error {
-	_, restorePoint, err := s.profile(ctx, profileID)
+	profile, restorePoint, err := s.profile(ctx, profileID)
 	if err != nil {
 		return err
 	}
@@ -845,13 +854,12 @@ func (s *CapabilityService) UpdateSubscription(ctx context.Context, profileID st
 		return err
 	}
 	return s.withMutation(ctx, "subscription.update", func() error {
-		if err := s.legacy.UpdateSubscription(ctx, restorePoint); err != nil {
-			return err
+		running := s.core != nil && s.core.Status().State == domain.CoreStateRunning
+		_, err := s.legacy.UpdateSubscriptionWithRuntime(ctx, restorePoint, running)
+		if errors.Is(err, legacy.ErrMutationRestoreFailed) && running && s.core != nil {
+			s.core.markFailed(profile.ID, "RESTORE_FAILED")
 		}
-		if s.core != nil && s.core.Status().State == domain.CoreStateRunning {
-			return s.legacy.Reload(ctx, restorePoint)
-		}
-		return nil
+		return err
 	})
 }
 

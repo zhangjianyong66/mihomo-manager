@@ -75,6 +75,15 @@ func (s *Supervisor) Current() (core.RuntimeSpec, bool) {
 	return s.spec, s.process != nil && s.status.State == domain.CoreStateRunning
 }
 
+func (s *Supervisor) runningProcessSequence(profileID domain.ProfileID) uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.process == nil || s.status.State != domain.CoreStateRunning || s.status.ProfileID != profileID {
+		return 0
+	}
+	return s.processSeq
+}
+
 func (s *Supervisor) Start(ctx context.Context, spec core.RuntimeSpec) error {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()

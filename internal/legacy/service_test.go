@@ -4,14 +4,19 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/zhangjianyong66/mihomo-manager/internal/config"
 	"github.com/zhangjianyong66/mihomo-manager/internal/domain"
+	"github.com/zhangjianyong66/mihomo-manager/internal/mihomo"
 	"github.com/zhangjianyong66/mihomo-manager/internal/store"
 )
 
@@ -292,6 +297,201 @@ func TestCompatibilityReplaceConfigChecksDigestAndValidates(t *testing.T) {
 	if err := compat.ReplaceConfig(context.Background(), result.Migration.ID, digest, original); !errors.Is(err, ErrConflict) {
 		t.Fatalf("stale digest error = %v", err)
 	}
+}
+
+func TestSubscriptionUpdateFinalizesOnceAfterRequestCancellation(t *testing.T) {
+	runtimeState := newSubscriptionRuntimeState()
+	runtimeServer := httptest.NewServer(runtimeState)
+	defer runtimeServer.Close()
+	subscriptionServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("proxies:\n  - {name: node-new, type: socks5, server: 127.0.0.1, port: 1080}\n"))
+	}))
+	defer subscriptionServer.Close()
+
+	service, restorePoint, configFile, original, validationLog := subscriptionCompatibilityFixture(t, runtimeServer.URL, subscriptionServer.URL)
+	if err := os.WriteFile(validationLog, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	service.repository = cancelOnExpectationRepository{Repository: service.repository, cancel: cancel}
+	result, err := service.Compatibility().UpdateSubscriptionWithRuntime(ctx, restorePoint, true)
+	if err != nil {
+		t.Fatalf("update subscription: %v", err)
+	}
+	if ctx.Err() == nil {
+		t.Fatal("expectation update did not cancel the request context")
+	}
+	if !result.Reloaded {
+		t.Fatal("result does not report its reload")
+	}
+	validationCalls, err := os.ReadFile(validationLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(string(validationCalls), "validated\n"); got != 1 {
+		t.Fatalf("native validation count = %d, want 1", got)
+	}
+	updated, err := os.ReadFile(configFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(updated), "node-new") || string(updated) == string(original) {
+		t.Fatalf("subscription config was not committed: %s", updated)
+	}
+	if got := runtimeState.reloads(); got != 1 {
+		t.Fatalf("runtime reload count = %d, want 1", got)
+	}
+	migration, err := service.repository.GetLegacyMigration(context.Background(), restorePoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exists, digest, err := currentDigest(configFile)
+	if err != nil || !exists {
+		t.Fatalf("read committed config digest: exists=%t err=%v", exists, err)
+	}
+	if expectedFileDigest(migration, "config.yaml") != digest {
+		t.Fatal("legacy expectation digest does not match committed config")
+	}
+}
+
+func TestSubscriptionUpdateRestoresConfigAndRuntimeWhenExpectationCommitFails(t *testing.T) {
+	runtimeState := newSubscriptionRuntimeState()
+	runtimeServer := httptest.NewServer(runtimeState)
+	defer runtimeServer.Close()
+	subscriptionServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("proxies:\n  - {name: node-new, type: socks5, server: 127.0.0.1, port: 1080}\n"))
+	}))
+	defer subscriptionServer.Close()
+
+	service, restorePoint, configFile, original, _ := subscriptionCompatibilityFixture(t, runtimeServer.URL, subscriptionServer.URL)
+	commitErr := errors.New("expectation store failed")
+	service.repository = expectationFailureRepository{Repository: service.repository, err: commitErr}
+	_, err := service.Compatibility().UpdateSubscriptionWithRuntime(context.Background(), restorePoint, true)
+	if !errors.Is(err, commitErr) || errors.Is(err, ErrMutationRestoreFailed) {
+		t.Fatalf("update error = %v", err)
+	}
+	updated, readErr := os.ReadFile(configFile)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if string(updated) != string(original) {
+		t.Fatalf("config was not restored:\n%s", updated)
+	}
+	if got := runtimeState.reloads(); got != 2 {
+		t.Fatalf("runtime reload count = %d, want update and restoration", got)
+	}
+	selected := runtimeState.selections()
+	if selected["GLOBAL"] != "node-old" || selected[mihomo.ProxyGroupName] != "node-old" {
+		t.Fatalf("runtime selections were not restored: %#v", selected)
+	}
+}
+
+func subscriptionCompatibilityFixture(t *testing.T, runtimeURL, subscriptionURL string) (*Service, domain.RestorePointID, string, []byte, string) {
+	t.Helper()
+	root := t.TempDir()
+	configDir := filepath.Join(root, "legacy")
+	if err := os.MkdirAll(configDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	configFile := filepath.Join(configDir, "config.yaml")
+	original := []byte(fmt.Sprintf("mode: rule\nexternal-controller: %s\nproxies:\n  - {name: node-old, type: socks5, server: 127.0.0.1, port: 1081}\nrules:\n  - MATCH,GLOBAL\n", strings.TrimPrefix(runtimeURL, "http://")))
+	if err := os.WriteFile(configFile, original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(configDir, "subscription.url"), []byte(subscriptionURL+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	validationLog := filepath.Join(root, "validation.log")
+	validator := filepath.Join(root, "fake-mihomo")
+	script := "#!/bin/sh\nprintf 'validated\\n' >> '" + validationLog + "'\nexit 0\n"
+	if err := os.WriteFile(validator, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	service, _ := testService(t, root, configDir, validator)
+	result, err := service.Apply(context.Background())
+	if err != nil {
+		t.Fatalf("apply legacy migration: %v", err)
+	}
+	return service, result.Migration.ID, configFile, original, validationLog
+}
+
+type subscriptionRuntimeState struct {
+	mu          sync.Mutex
+	reloadCount int
+	selected    map[string]string
+}
+
+func newSubscriptionRuntimeState() *subscriptionRuntimeState {
+	return &subscriptionRuntimeState{selected: make(map[string]string)}
+}
+
+func (s *subscriptionRuntimeState) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	switch {
+	case r.Method == http.MethodGet && (r.URL.Path == "/proxies/GLOBAL" || r.URL.Path == "/proxies/"+mihomo.ProxyGroupName):
+		_, _ = w.Write([]byte(`{"all":["node-old"],"now":"node-old"}`))
+	case r.Method == http.MethodPut && r.URL.Path == "/configs":
+		s.mu.Lock()
+		s.reloadCount++
+		s.mu.Unlock()
+	case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/proxies/"):
+		var payload map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		s.mu.Lock()
+		s.selected[strings.TrimPrefix(r.URL.Path, "/proxies/")] = payload["name"]
+		s.mu.Unlock()
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (s *subscriptionRuntimeState) reloads() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.reloadCount
+}
+
+func (s *subscriptionRuntimeState) selections() map[string]string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	result := make(map[string]string, len(s.selected))
+	for group, selected := range s.selected {
+		result[group] = selected
+	}
+	return result
+}
+
+type cancelOnExpectationRepository struct {
+	Repository
+	cancel context.CancelFunc
+}
+
+func (r cancelOnExpectationRepository) UpdateLegacyFileExpectations(ctx context.Context, migration domain.LegacyMigration) error {
+	r.cancel()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return r.Repository.UpdateLegacyFileExpectations(ctx, migration)
+}
+
+type expectationFailureRepository struct {
+	Repository
+	err error
+}
+
+func (r expectationFailureRepository) UpdateLegacyFileExpectations(context.Context, domain.LegacyMigration) error {
+	return r.err
+}
+
+func expectedFileDigest(migration domain.LegacyMigration, relativePath string) string {
+	for _, file := range migration.Files {
+		if file.RelativePath == relativePath {
+			return file.ExpectedSHA256
+		}
+	}
+	return ""
 }
 
 func testService(t *testing.T, root, configDir, validator string) (*Service, *store.Store) {

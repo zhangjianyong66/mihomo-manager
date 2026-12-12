@@ -181,9 +181,11 @@ func (s *Server) Run(ctx context.Context) (finalErr error) {
 	mux.HandleFunc("/v1/migrations/status", s.handleMigrationStatus)
 	mux.HandleFunc("/v1/migrations/rollback", s.handleMigrationRollback)
 	if s.capabilities != nil {
-		registerCapabilityRoutes(mux, s.capabilities)
+		registerCapabilityRoutes(mux, s.capabilities, ctx)
 	}
-	handler := ipc.NewServer(NewRequestCache(5*time.Minute, 1024).Middleware(mux))
+	cache := NewRequestCache(5*time.Minute, 1024)
+	cache.coalescedPath = closeAllConnectionsPath
+	handler := ipc.NewServer(cache.Middleware(mux))
 	s.http = &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 64 << 10}
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- s.http.Serve(listener) }()

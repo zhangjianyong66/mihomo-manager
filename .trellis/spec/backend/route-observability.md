@@ -11,8 +11,10 @@
 ```text
 mm route connections [--profile ID] [--output table|json]
 mm route connections --follow [--profile ID] [--output text|ndjson]
+mm route connections close-all [--profile ID] [--output table|json]
 GET /v1/connections?profileId=...
-GET /v1/connections/follow?profileId=...
+GET /v1/connections/follow?profileId=...[&includeTraffic=true]
+POST /v1/connections/close-all
 ```
 
 ```go
@@ -20,7 +22,12 @@ type RoutingRuntime interface {
     Connections(context.Context) ([]mihomo.RuntimeConnection, error)
 }
 
+type ConnectionSnapshotter interface {
+    ConnectionSnapshot(context.Context) (mihomo.RuntimeConnectionSnapshot, error)
+}
+
 type ConnectionService interface {
+    CloseAllConnections(context.Context, string) error
     Connections(context.Context, app.ConnectionRequest) ([]app.Connection, error)
     FollowConnections(context.Context, app.ConnectionRequest) <-chan app.ConnectionEvent
 }
@@ -34,14 +41,18 @@ type platform.ProxyInspector interface {
 
 - `/connections` 原始 JSON 只在 `internal/mihomo` 解码一次；`connections:null` 和缺失字段按空列表/零值处理，string/number destination port 统一为 `int`。
 - 每条 typed connection 包含 ID、host、destination IP/port、network、rule/payload、完整 chains、upload/download、start 和 warnings。最终节点只取 mihomo chains 首项，禁止根据静态组配置猜测。
+- CLI snapshot table 与 follow text 分列展示 host 和 destination IP；带端口时分别显示为 host:port 与 destinationIP:port。JSON/NDJSON 保留 `host`、`destinationIp` 和兼容字段 `target`。
 - runtime 单响应仍限 1 MiB，活动连接最多 `mihomo.MaxRuntimeConnections == 4096`。负计数归零并产生 warning；非法端口/时间不得附带原始值。
 - follow 每秒轮询，以 ID 比较有界上一快照：新增为 `open`，可见字段改变为 `update`，消失为 `closed` 并携带最后快照。事件按 ID 排序；IPC writer 唯一分配从 1 递增的 seq，并以 `done|error` 终止。
-- TUI 只保留当前活动 map 和最多 20 条关闭提示；进入页面创建派生 context，Esc 必须 cancel。`Update` 通过单一 reducer 处理三种 action，`View` 只排序和渲染。
+- TUI 通过 `ConnectionRequest.IncludeTraffic` 显式订阅网速。仅在 `includeTraffic=true` 时，每轮差异事件后追加一条 `action=traffic` 事件，即使没有连接变化也发送。事件中的 `traffic.total` 和按 ID 索引的 `traffic.connections` 以 B/s 表示下载与上传速度。CLI 默认流仍只有三种连接动作。
+- daemon 复用一次 `/connections` 快照，以 `downloadTotal`、`uploadTotal` 和每条连接的累计量分别计算增量，除以实际采样秒数。总速包括采样间结束的短连接，过滤不影响总速。新连接、缺失计数、计数回退或 Core 更换时相应速度待采样，显示 `—`，只有有效的零增量显示 `0 B/s`。旧 daemon 无网速事件时继续展示连接。
+- TUI 只保留当前活动 map、最新速率和最多 20 条关闭提示。进入页面创建派生 context，离页取消订阅，按订阅代次忽略迟到消息，流结束清空速率。`Update` 通过单一 reducer 处理事件，`View` 只排序和渲染。网速按 1024 自动换算，`u` 仅切换累计流量单位。
 - mihomo listener 从活动 legacy 配置读取 mixed/http/socks port；GNOME 由 daemon 受控执行 `gsettings get`，CLI env 由客户端进程读取 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY` 及小写形式。
 - Darwin 不实现系统代理读写，system proxy inspector/configurator 返回 typed `platform.ErrUnsupported`，状态展示“macOS 系统代理暂不支持”，且不得执行 `gsettings` 或 `networksetup`；Bash 环境代理能力不扩展到 Zsh。
 - endpoint 在 `internal/platform` 投影为 scheme/host/port 后才进入 DTO；userinfo、path、query、fragment 永不保留。HTTP/HTTPS source 只匹配 http/mixed，SOCKS/ALL_PROXY 只匹配 socks/mixed，host 必须为等价 loopback 且端口相同。
 - 状态固定为 `matched|mismatched|disabled|unknown`。mismatch 产生“普通应用流量不会进入 mihomo”warning；unknown 不使 mode 查询/切换失败。诊断不得调用 `gsettings set`、探测 PID、停止 xray/其他进程或占用端口。
 - 连接快照、事件、目标地址和关闭提示不写 SQLite、operation recovery 或持久日志。
+- 手动断开全部连接作用于活动档案运行中的 mihomo Core。TUI 从实时连接页或节点列表按 Ctrl+X 后由 Enter 确认，Esc 取消；CLI 显式调用 close-all 即执行。筛选和节点选择不限制断开范围。daemon 经 Coordinator 调用一次 runtime DELETE /connections；成功表示 Core 已处理请求，应用可以重连。
 
 ### 代理配置写入边界
 
@@ -57,7 +68,7 @@ type platform.ProxyInspector interface {
 | `/connections` 非 2xx、非法/多 JSON、超过 1 MiB | 502 `UPSTREAM_FAILURE`，不回显 response body |
 | 连接数超过 4096 | 502 `UPSTREAM_FAILURE`，follow 以 error terminal 结束 |
 | follow 客户端取消 | 关闭 HTTP body/channel，producer 退出；CLI 取消按成功结束 |
-| stream action 非 `open|update|closed` 或 seq 不单调 | app/IPC 拒绝，终止为 stream error |
+| 未知 action、未订阅的 `traffic` 或 seq 不单调 | app/IPC 拒绝，终止为 stream error |
 | gsettings 缺失、无 DBus、未知 GNOME mode | 三个 GNOME source 为 `unknown`，mode 本身仍成功 |
 | env URL 无 host/port 或不可解析 | 对应 source 为 `unknown`，错误不包含原 URL |
 | source 协议、loopback 或端口不匹配 | `mismatched` 和 typed warning，不修改系统状态 |

@@ -15,6 +15,8 @@ import (
 
 var ErrConnectionRuntimeUnavailable = errors.New("mihomo connection runtime is unavailable")
 
+var errCloseAllConnectionsFailed = errors.New("closing all mihomo connections failed")
+
 const defaultConnectionPollInterval = time.Second
 
 type ConnectionInfo struct {
@@ -34,27 +36,18 @@ type ConnectionInfo struct {
 }
 
 type ConnectionEvent struct {
-	Action     string         `json:"action"`
-	Connection ConnectionInfo `json:"connection"`
-	Time       time.Time      `json:"time"`
-	Err        error          `json:"-"`
-	Finished   bool           `json:"-"`
+	Action     string             `json:"action"`
+	Connection *ConnectionInfo    `json:"connection,omitempty"`
+	Traffic    *ConnectionTraffic `json:"traffic,omitempty"`
+	Time       time.Time          `json:"time"`
+	Err        error              `json:"-"`
+	Finished   bool               `json:"-"`
 }
 
 func (s *CapabilityService) Connections(ctx context.Context, profileID string) ([]ConnectionInfo, error) {
-	profile, _, err := s.profile(ctx, profileID)
+	runtime, _, err := s.connectionRuntime(ctx, profileID)
 	if err != nil {
 		return nil, err
-	}
-	if !profile.Active {
-		return nil, fmt.Errorf("profile %s is not active: %w", profile.ID, ErrCapabilityUnsupported)
-	}
-	state, runtime, err := s.routingRuntime(profile.ID)
-	if err != nil {
-		return nil, err
-	}
-	if state != domain.CoreStateRunning || runtime == nil {
-		return nil, ErrConnectionRuntimeUnavailable
 	}
 	values, err := runtime.Connections(ctx)
 	if err != nil {
@@ -65,6 +58,40 @@ func (s *CapabilityService) Connections(ctx context.Context, profileID string) (
 		result = append(result, convertConnection(value))
 	}
 	return result, nil
+}
+
+func (s *CapabilityService) CloseAllConnections(ctx context.Context, profileID string) error {
+	return s.withMutation(ctx, "connections.close-all", func() error {
+		runtime, _, err := s.connectionRuntime(ctx, profileID)
+		if err != nil {
+			return err
+		}
+		if err := runtime.CloseConnections(ctx); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("%w: %v", errCloseAllConnectionsFailed, err)
+		}
+		return nil
+	})
+}
+
+func (s *CapabilityService) connectionRuntime(ctx context.Context, profileID string) (mihomo.RoutingRuntime, domain.ProfileID, error) {
+	profile, _, err := s.profile(ctx, profileID)
+	if err != nil {
+		return nil, "", err
+	}
+	if !profile.Active {
+		return nil, "", fmt.Errorf("profile %s is not active: %w", profile.ID, ErrCapabilityUnsupported)
+	}
+	state, runtime, err := s.routingRuntime(profile.ID)
+	if err != nil {
+		return nil, "", err
+	}
+	if state != domain.CoreStateRunning || runtime == nil {
+		return nil, "", ErrConnectionRuntimeUnavailable
+	}
+	return runtime, profile.ID, nil
 }
 
 func convertConnection(value mihomo.RuntimeConnection) ConnectionInfo {
@@ -88,20 +115,21 @@ func convertConnection(value mihomo.RuntimeConnection) ConnectionInfo {
 	}
 }
 
-func (s *CapabilityService) FollowConnections(ctx context.Context, profileID string) (<-chan ConnectionEvent, error) {
-	profile, _, err := s.profile(ctx, profileID)
+func (s *CapabilityService) FollowConnections(ctx context.Context, profileID string, includeTraffic bool) (<-chan ConnectionEvent, error) {
+	runtime, id, err := s.connectionRuntime(ctx, profileID)
 	if err != nil {
 		return nil, err
 	}
-	if !profile.Active {
-		return nil, fmt.Errorf("profile %s is not active: %w", profile.ID, ErrCapabilityUnsupported)
+	fetch := func(ctx context.Context) (mihomo.RuntimeConnectionSnapshot, error) {
+		values, err := runtime.Connections(ctx)
+		return mihomo.RuntimeConnectionSnapshot{Connections: values}, err
 	}
-	state, runtime, err := s.routingRuntime(profile.ID)
-	if err != nil {
-		return nil, err
-	}
-	if state != domain.CoreStateRunning || runtime == nil {
-		return nil, ErrConnectionRuntimeUnavailable
+	var process func() uint64
+	if includeTraffic {
+		if source, ok := runtime.(mihomo.ConnectionSnapshotter); ok {
+			fetch = source.ConnectionSnapshot
+		}
+		process = func() uint64 { return s.core.supervisor.runningProcessSequence(id) }
 	}
 	interval := s.connectionPollInterval
 	if interval <= 0 {
@@ -112,21 +140,28 @@ func (s *CapabilityService) FollowConnections(ctx context.Context, profileID str
 		clock = time.Now
 	}
 	result := make(chan ConnectionEvent, 64)
-	go produceConnectionEvents(ctx, result, interval, clock, runtime.Connections)
+	go produceConnectionEvents(ctx, result, interval, clock, fetch, process)
 	return result, nil
 }
 
-func produceConnectionEvents(ctx context.Context, output chan<- ConnectionEvent, interval time.Duration, clock func() time.Time, fetch func(context.Context) ([]mihomo.RuntimeConnection, error)) {
+func produceConnectionEvents(ctx context.Context, output chan<- ConnectionEvent, interval time.Duration, clock func() time.Time, fetch func(context.Context) (mihomo.RuntimeConnectionSnapshot, error), process func() uint64) {
 	defer close(output)
 	previous := map[string]ConnectionInfo{}
+	var sampler trafficSampler
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
-		values, err := fetch(ctx)
+		var sequence uint64
+		if process != nil {
+			sequence = process()
+		}
+		snapshot, err := fetch(ctx)
 		if err != nil {
 			sendDaemonConnectionEvent(ctx, output, ConnectionEvent{Err: err, Finished: true})
 			return
 		}
+		now := clock()
+		values := snapshot.Connections
 		current := make(map[string]ConnectionInfo, len(values))
 		for _, value := range values {
 			info := convertConnection(value)
@@ -139,7 +174,20 @@ func produceConnectionEvents(ctx context.Context, output chan<- ConnectionEvent,
 			sendDaemonConnectionEvent(ctx, output, ConnectionEvent{Err: fmt.Errorf("connection follow limit exceeded: %d", len(current)), Finished: true})
 			return
 		}
-		emitConnectionDiff(ctx, output, clock().UTC(), previous, current)
+		var traffic *ConnectionTraffic
+		if process != nil {
+			if sequence != process() {
+				// A sample taken across a restart belongs to neither baseline.
+				sampler = trafficSampler{}
+				traffic = &ConnectionTraffic{}
+			} else {
+				traffic = sampler.sample(snapshot, now, sequence)
+			}
+		}
+		emitConnectionDiff(ctx, output, now.UTC(), previous, current)
+		if traffic != nil && !sendDaemonConnectionEvent(ctx, output, ConnectionEvent{Action: "traffic", Time: now.UTC(), Traffic: traffic}) {
+			return
+		}
 		previous = current
 		select {
 		case <-ctx.Done():
@@ -167,15 +215,15 @@ func emitConnectionDiff(ctx context.Context, output chan<- ConnectionEvent, now 
 		after, exists := current[id]
 		switch {
 		case !existed && exists:
-			if !sendDaemonConnectionEvent(ctx, output, ConnectionEvent{Action: "open", Connection: after, Time: now}) {
+			if !sendDaemonConnectionEvent(ctx, output, ConnectionEvent{Action: "open", Connection: &after, Time: now}) {
 				return
 			}
 		case existed && !exists:
-			if !sendDaemonConnectionEvent(ctx, output, ConnectionEvent{Action: "closed", Connection: before, Time: now}) {
+			if !sendDaemonConnectionEvent(ctx, output, ConnectionEvent{Action: "closed", Connection: &before, Time: now}) {
 				return
 			}
 		case existed && exists && !reflect.DeepEqual(before, after):
-			if !sendDaemonConnectionEvent(ctx, output, ConnectionEvent{Action: "update", Connection: after, Time: now}) {
+			if !sendDaemonConnectionEvent(ctx, output, ConnectionEvent{Action: "update", Connection: &after, Time: now}) {
 				return
 			}
 		}

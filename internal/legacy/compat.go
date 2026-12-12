@@ -10,11 +10,16 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/zhangjianyong66/mihomo-manager/internal/config"
 	"github.com/zhangjianyong66/mihomo-manager/internal/domain"
 	"github.com/zhangjianyong66/mihomo-manager/internal/mihomo"
 )
+
+var ErrMutationRestoreFailed = errors.New("legacy mutation restore failed")
+
+const subscriptionRecoveryTimeout = 40 * time.Second
 
 type Compatibility struct{ service *Service }
 
@@ -67,11 +72,27 @@ func (c *Compatibility) UpdateSubscription(ctx context.Context, id domain.Restor
 }
 
 func (c *Compatibility) UpdateSubscriptionWithResult(ctx context.Context, id domain.RestorePointID) (mihomo.SubscriptionUpdateResult, error) {
+	return c.updateSubscription(ctx, id, nil)
+}
+
+func (c *Compatibility) UpdateSubscriptionWithRuntime(ctx context.Context, id domain.RestorePointID, running bool) (mihomo.SubscriptionUpdateResult, error) {
+	return c.updateSubscription(ctx, id, &running)
+}
+
+func (c *Compatibility) updateSubscription(ctx context.Context, id domain.RestorePointID, running *bool) (mihomo.SubscriptionUpdateResult, error) {
 	var result mihomo.SubscriptionUpdateResult
-	err := c.mutate(ctx, id, true, func(client *mihomo.Client) error {
+	err := c.mutateWithRecovery(ctx, id, func(client *mihomo.Client) error {
 		var err error
-		result, err = client.UpdateSubscriptionWithResult()
+		if running == nil {
+			result, err = client.UpdateSubscriptionWithResultContext(ctx)
+		} else {
+			result, err = client.UpdateSubscriptionWithRuntimeContext(ctx, *running)
+		}
 		return err
+	}, func(recoveryCtx context.Context, client *mihomo.Client) error {
+		return client.RestoreSubscriptionUpdate(recoveryCtx, result)
+	}, func() time.Time {
+		return result.TransactionDeadline()
 	})
 	return result, err
 }
@@ -212,23 +233,23 @@ func (c *Compatibility) SelectNode(ctx context.Context, id domain.RestorePointID
 	return c.inspect(ctx, id, func(client *mihomo.Client) error { return client.SwitchNodeInGroup(group, node) })
 }
 
-func (c *Compatibility) TestNodes(ctx context.Context, id domain.RestorePointID, group string, concurrency, limit int) (<-chan mihomo.NodeTestEvent, error) {
+func (c *Compatibility) TestNodes(ctx context.Context, id domain.RestorePointID, group string, concurrency, limit int, options ...mihomo.NodeTestOptions) (<-chan mihomo.NodeTestEvent, error) {
 	var stream <-chan mihomo.NodeTestEvent
 	err := c.inspect(ctx, id, func(client *mihomo.Client) error {
 		if strings.TrimSpace(group) == "" {
-			stream = client.TestNodesStreamWithStop(concurrency, limit, ctx.Done())
+			stream = client.TestNodesStreamWithStop(concurrency, limit, ctx.Done(), options...)
 		} else {
-			stream = client.TestGroupNodesStreamWithStop(group, concurrency, limit, ctx.Done())
+			stream = client.TestGroupNodesStreamWithStop(group, concurrency, limit, ctx.Done(), options...)
 		}
 		return nil
 	})
 	return stream, err
 }
 
-func (c *Compatibility) TestNode(ctx context.Context, id domain.RestorePointID, group, node string) (<-chan mihomo.NodeTestEvent, error) {
+func (c *Compatibility) TestNode(ctx context.Context, id domain.RestorePointID, group, node string, options ...mihomo.NodeTestOptions) (<-chan mihomo.NodeTestEvent, error) {
 	var stream <-chan mihomo.NodeTestEvent
 	err := c.inspect(ctx, id, func(client *mihomo.Client) error {
-		stream = client.TestNodeStreamWithStop(group, node, ctx.Done())
+		stream = client.TestNodeStreamWithStop(group, node, ctx.Done(), options...)
 		return nil
 	})
 	return stream, err
@@ -296,6 +317,14 @@ func (c *Compatibility) load(ctx context.Context, id domain.RestorePointID) (dom
 }
 
 func (c *Compatibility) mutate(ctx context.Context, id domain.RestorePointID, validate bool, action func(*mihomo.Client) error) error {
+	return c.mutateWithFinalization(ctx, id, validate, action, nil, nil)
+}
+
+func (c *Compatibility) mutateWithRecovery(ctx context.Context, id domain.RestorePointID, action func(*mihomo.Client) error, rollback func(context.Context, *mihomo.Client) error, deadline func() time.Time) error {
+	return c.mutateWithFinalization(ctx, id, false, action, rollback, deadline)
+}
+
+func (c *Compatibility) mutateWithFinalization(ctx context.Context, id domain.RestorePointID, validate bool, action func(*mihomo.Client) error, rollback func(context.Context, *mihomo.Client) error, deadline func() time.Time) error {
 	c.service.opMu.Lock()
 	defer c.service.opMu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -326,26 +355,43 @@ func (c *Compatibility) mutate(ctx context.Context, id domain.RestorePointID, va
 	}
 	client := compatibilityClient(paths)
 	if err := action(client); err != nil {
-		_ = restoreSource(paths.ConfigDir, before)
+		if restoreErr := restoreSource(paths.ConfigDir, before); restoreErr != nil || errors.Is(err, mihomo.ErrSubscriptionRestoreFailed) {
+			return errors.Join(ErrMutationRestoreFailed, err, restoreErr)
+		}
 		return err
+	}
+	finalizationCtx := ctx
+	if deadline != nil {
+		var cancel context.CancelFunc
+		finalizationCtx, cancel = context.WithDeadline(context.WithoutCancel(ctx), deadline())
+		defer cancel()
+	}
+	restoreAfterCommit := func(cause error) error {
+		fileErr := restoreSource(paths.ConfigDir, before)
+		if rollback == nil {
+			return errors.Join(cause, fileErr)
+		}
+		recoveryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), subscriptionRecoveryTimeout)
+		defer cancel()
+		runtimeErr := rollback(recoveryCtx, client)
+		if fileErr != nil || runtimeErr != nil {
+			return errors.Join(ErrMutationRestoreFailed, cause, fileErr, runtimeErr)
+		}
+		return cause
 	}
 	if err := secureMutationFiles(paths.ConfigDir, relatives); err != nil {
-		_ = restoreSource(paths.ConfigDir, before)
-		return err
+		return restoreAfterCommit(err)
 	}
 	if validate {
-		if err := validateConfig(ctx, paths.ConfigDir, paths.ConfigFile, paths.MihomoBin); err != nil {
-			_ = restoreSource(paths.ConfigDir, before)
-			return fmt.Errorf("%w: %v", ErrValidation, err)
+		if err := validateConfig(finalizationCtx, paths.ConfigDir, paths.ConfigFile, paths.MihomoBin); err != nil {
+			return restoreAfterCommit(fmt.Errorf("%w: %v", ErrValidation, err))
 		}
 	}
 	if err := refreshExpected(&migration); err != nil {
-		_ = restoreSource(paths.ConfigDir, before)
-		return err
+		return restoreAfterCommit(err)
 	}
-	if err := c.service.repository.UpdateLegacyFileExpectations(ctx, migration); err != nil {
-		_ = restoreSource(paths.ConfigDir, before)
-		return err
+	if err := c.service.repository.UpdateLegacyFileExpectations(finalizationCtx, migration); err != nil {
+		return restoreAfterCommit(err)
 	}
 	return nil
 }
