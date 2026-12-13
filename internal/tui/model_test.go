@@ -1117,7 +1117,7 @@ func TestConnectionsViewUsesFixedWideColumnsAndNarrowRows(t *testing.T) {
 	narrow := model.View()
 	if !strings.Contains(narrow, "open  域名 dns.example.com:53\n") ||
 		!strings.Contains(narrow, "  IP 2001:db8::1\n") ||
-		!strings.Contains(narrow, "Match | DIRECT | 累计 ↑ 0.0 KB ↓ 0.0 KB") {
+		!strings.Contains(narrow, "Match | DIRECT | 累计 ↑ 1 B ↓ 2 B") {
 		t.Fatalf("narrow view is not stable: %s", narrow)
 	}
 	for _, line := range strings.Split(narrow, "\n") {
@@ -1148,29 +1148,32 @@ func TestTUIConnectionEndpointsKeepDomainAndDestinationIPSeparate(t *testing.T) 
 	}
 }
 
-func TestConnectionsTrafficUnitTogglesBetweenKBAndMB(t *testing.T) {
+func TestConnectionsTrafficUnitsAreAutomaticAndAllowFilteringByU(t *testing.T) {
 	model := New(&fakeTUIService{})
 	model.actionCtx, model.page = "connections_live", actionMenu
 	model.connections = map[string]app.Connection{"a": {
-		ID: "a", Host: "example.com", Upload: 1024 * 1024, Download: 2 * 1024 * 1024,
+		ID: "a", Host: "upload.example.com", Upload: 512, Download: 3 << 29,
 	}}
 	model.connectionLastAction = map[string]app.ConnectionAction{"a": app.ConnectionActionOpen}
 	model.width, model.height = 136, 24
 
-	if view := model.View(); !strings.Contains(view, "上传(KB)") || !strings.Contains(view, "1024.0 KB") || !strings.Contains(view, "2048.0 KB") {
-		t.Fatalf("default KB view is incorrect: %s", view)
+	view := model.View()
+	if !strings.Contains(view, "512 B") || !strings.Contains(view, "1.50 GB") || strings.Contains(view, "累计单位") {
+		t.Fatalf("unexpected cumulative traffic display: %s", view)
+	}
+	key := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("u")}
+	next, _ := model.Update(key)
+	model = next.(Model)
+	if model.View() != view {
+		t.Fatalf("u changed the connection list: %s", model.View())
 	}
 
-	next, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("u")})
+	next, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("/")})
+	next, _ = next.Update(key)
 	model = next.(Model)
-	if view := model.View(); !strings.Contains(view, "上传(MB)") || !strings.Contains(view, "1.0 MB") || !strings.Contains(view, "2.0 MB") {
-		t.Fatalf("MB view is incorrect: %s", view)
-	}
-
-	next, _ = model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("u")})
-	model = next.(Model)
-	if view := model.View(); !strings.Contains(view, "上传(KB)") || !strings.Contains(view, "1024.0 KB") {
-		t.Fatalf("returning to KB view is incorrect: %s", view)
+	model.width = 48
+	if model.connectionFilter != "u" || !strings.Contains(model.View(), "累计 ↑ 512 B ↓ 1.50 GB") {
+		t.Fatalf("filter %q lost automatic units: %s", model.connectionFilter, model.View())
 	}
 }
 

@@ -55,13 +55,37 @@ func TestConnectionsTrafficStylesWorkWithAndWithoutColor(t *testing.T) {
 	}
 }
 
+func TestConnectionsCumulativeBytes(t *testing.T) {
+	for _, test := range []struct {
+		bytes int64
+		want  string
+	}{
+		{0, "0 B"},
+		{1023, "1023 B"},
+		{1024, "1.00 KB"},
+		{1536, "1.50 KB"},
+		{1<<20 - 6, "1023.99 KB"},
+		{1<<20 - 5, "1.00 MB"},
+		{1 << 20, "1.00 MB"},
+		{3 << 29, "1.50 GB"},
+		{1 << 40, "1.00 TB"},
+		{1 << 50, "1.00 PB"},
+		{1 << 60, "1.00 EB"},
+		{math.MaxInt64, "8.00 EB"},
+	} {
+		if got := tuiFormatConnectionBytes(test.bytes); got != test.want {
+			t.Errorf("%d bytes formatted as %q, want %q", test.bytes, got, test.want)
+		}
+	}
+}
+
 func TestConnectionsTrafficNarrowDetailsKeepLargeCumulativeCounts(t *testing.T) {
 	connection := app.Connection{
 		Rule: strings.Repeat("长规则", 15), Chains: []string{strings.Repeat("长链路", 20)},
 		Upload: math.MaxInt64, Download: math.MaxInt64 / 2,
 	}
-	got := renderConnectionDetails(connection, connectionTrafficUnitKB, 46)
-	if lipgloss.Width(got) > 46 || !strings.HasSuffix(got, " | 累计 ↑ 9.0e+15 KB ↓ 4.5e+15 KB") {
+	got := renderConnectionDetails(connection, 46)
+	if lipgloss.Width(got) > 46 || !strings.HasSuffix(got, " | 累计 ↑ 8.00 EB ↓ 4.00 EB") {
 		t.Fatalf("narrow details = %q", got)
 	}
 }
@@ -78,7 +102,7 @@ func TestConnectionsTrafficLayoutsAndScrolling(t *testing.T) {
 				model.reduceConnectionEvent(app.ConnectionEvent{Action: app.ConnectionActionOpen, Connection: &app.Connection{
 					ID: id, Host: "test-" + id + ".example.com", DestinationIP: "2001:db8::1", DestinationPort: 443,
 					Network: "tcp", Rule: "Match", Chains: []string{strings.Repeat("长链路", 20)}, FinalNode: "Proxy",
-					Upload: 1024 * 1024, Download: 2048 * 1024,
+					Upload: 1<<20 - 6, Download: 3 << 29,
 				}})
 			}
 			model.reduceConnectionEvent(app.ConnectionEvent{Action: app.ConnectionActionTraffic, Traffic: &app.ConnectionTraffic{
@@ -104,20 +128,23 @@ func TestConnectionsTrafficLayoutsAndScrolling(t *testing.T) {
 			if width < 134 {
 				if len(lines) < 9 || !strings.Contains(lines[5], "open  域名 test-00.example.com:443") ||
 					!strings.Contains(lines[6], "2001:db8::1") || lines[7] != "  ↓ 1.00 KB/s  ↑ 0 B/s" ||
-					!strings.Contains(lines[8], "Match | ") || !strings.HasSuffix(lines[8], " | 累计 ↑ 1024.0 KB ↓ 2048.0 KB") {
+					!strings.Contains(lines[8], "Match | ") || !strings.HasSuffix(lines[8], " | 累计 ↑ 1023.99 KB ↓ 1.50 GB") {
 					t.Fatalf("narrow view does not show four separate lines: %s", view)
 				}
 			} else {
 				header := lines[5]
 				beforeDownload, _, foundDownload := strings.Cut(header, "↓ 下载速度")
 				beforeUpload, _, foundUpload := strings.Cut(header, "↑ 上传速度")
-				if !foundDownload || !foundUpload || !strings.Contains(header, "上传(KB)") || !strings.Contains(header, "下载(KB)") {
+				if !foundDownload || !foundUpload || !strings.HasSuffix(header, "上传        下载") {
 					t.Fatalf("wide header does not include speed and cumulative columns: %q", header)
 				}
 				downloadRight := lipgloss.Width(beforeDownload + "↓ 下载速度")
 				uploadRight := lipgloss.Width(beforeUpload + "↑ 上传速度")
 				for index, rates := range [][2]string{{"1.00 KB/s", "0 B/s"}, {"2.50 MB/s", "2.00 KB/s"}} {
 					row := lines[6+index]
+					if !strings.HasSuffix(row, "1023.99 KB     1.50 GB") || lipgloss.Width(row) != lipgloss.Width(header) {
+						t.Errorf("cumulative counts do not align with header in row %q", row)
+					}
 					for column, right := range []int{downloadRight, uploadRight} {
 						prefix, _, found := strings.Cut(row, rates[column])
 						if !found || lipgloss.Width(prefix+rates[column]) != right {
@@ -137,12 +164,6 @@ func TestConnectionsTrafficLayoutsAndScrolling(t *testing.T) {
 			if view := model.View(); !strings.Contains(view, "Core 总速  ↓ 12.36 MB/s  ↑ 856.42 KB/s") ||
 				!strings.Contains(view, "test-00.example.com") || strings.Contains(view, "test-11.example.com") {
 				t.Fatalf("filter changed Core total or left an incorrect scroll window: %s", view)
-			}
-			next, _ := model.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'u'}})
-			model = next.(Model)
-			if view := model.View(); !strings.Contains(view, "1.0 MB") || !strings.Contains(view, "2.0 MB") ||
-				!strings.Contains(view, "1.00 KB/s") || !strings.Contains(view, "Core 总速  ↓ 12.36 MB/s  ↑ 856.42 KB/s") {
-				t.Fatalf("switching cumulative units changed speeds or omitted counts: %s", view)
 			}
 		})
 	}

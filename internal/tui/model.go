@@ -156,7 +156,6 @@ type Model struct {
 	connectionLastAction       map[string]app.ConnectionAction
 	connectionFilter           string
 	connectionScroll           int
-	connectionUnit             connectionTrafficUnit
 	connectionErr              error
 	connectionFinished         bool
 	closeConnectionsConfirm    bool
@@ -261,13 +260,6 @@ type connectionStreamStartedMsg struct {
 	generation uint64
 }
 type closeAllConnectionsDoneMsg struct{ err error }
-
-type connectionTrafficUnit uint8
-
-const (
-	connectionTrafficUnitKB connectionTrafficUnit = iota
-	connectionTrafficUnitMB
-)
 
 const connectionWideMinWidth = 134
 
@@ -1066,12 +1058,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			switch s {
 			case "tab", "/":
 				return m, m.input.Focus()
-			case "u":
-				if m.connectionUnit == connectionTrafficUnitKB {
-					m.connectionUnit = connectionTrafficUnitMB
-				} else {
-					m.connectionUnit = connectionTrafficUnitKB
-				}
 			case "up":
 				if m.connectionScroll > 0 {
 					m.connectionScroll--
@@ -2871,7 +2857,6 @@ func (m Model) renderConnectionsView(title string) string {
 	scroll := min(max(0, m.connectionScroll), maxScroll)
 	start, end := scroll, min(len(ids), scroll+visible)
 	var body strings.Builder
-	unit := connectionTrafficUnitLabel(m.connectionUnit)
 	if m.width >= connectionWideMinWidth {
 		const (
 			actionWidth    = 6
@@ -2889,7 +2874,7 @@ func (m Model) renderConnectionsView(title string) string {
 			padTUIDisplay("事件", actionWidth), padTUIDisplay("目标域名", domainWidth), padTUIDisplay("目标 IP", ipWidth),
 			padTUIDisplay("网络", networkWidth), padTUIDisplay("规则", ruleWidth), padTUIDisplay("最终节点", nodeWidth),
 			rightAlignConnectionCell("↓ 下载速度", rateWidth), rightAlignConnectionCell("↑ 上传速度", rateWidth),
-			padTUIDisplay("上传("+unit+")", bytesWidth), padTUIDisplay("下载("+unit+")", bytesWidth),
+			rightAlignConnectionCell("上传", bytesWidth), rightAlignConnectionCell("下载", bytesWidth),
 		}
 		body.WriteString(strings.Join(headers, " ") + "\n")
 		for _, id := range ids[start:end] {
@@ -2901,8 +2886,8 @@ func (m Model) renderConnectionsView(title string) string {
 				padTUIDisplay(tuiConnectionRule(value), ruleWidth), padTUIDisplay(emptyTUIDash(value.FinalNode), nodeWidth),
 				connectionDownloadStyle.Render(rightAlignConnectionCell(tuiFormatConnectionRate(rate.Download), rateWidth)),
 				connectionUploadStyle.Render(rightAlignConnectionCell(tuiFormatConnectionRate(rate.Upload), rateWidth)),
-				padTUIDisplay(tuiFormatConnectionBytes(value.Upload, m.connectionUnit, bytesWidth), bytesWidth),
-				padTUIDisplay(tuiFormatConnectionBytes(value.Download, m.connectionUnit, bytesWidth), bytesWidth),
+				rightAlignConnectionCell(tuiFormatConnectionBytes(value.Upload), bytesWidth),
+				rightAlignConnectionCell(tuiFormatConnectionBytes(value.Download), bytesWidth),
 			}
 			body.WriteString(strings.Join(row, " ") + "\n")
 		}
@@ -2918,7 +2903,7 @@ func (m Model) renderConnectionsView(title string) string {
 			body.WriteString(domainPrefix + truncateDisplayWidth(tuiConnectionDomain(value), max(1, lineWidth-lipgloss.Width(domainPrefix))) + "\n")
 			body.WriteString(ipPrefix + truncateDisplayWidth(tuiConnectionIP(value), max(1, lineWidth-lipgloss.Width(ipPrefix))) + "\n")
 			body.WriteString("  " + renderConnectionRates(m.connectionRates[id], lipgloss.NewStyle()) + "\n")
-			body.WriteString(renderConnectionDetails(value, m.connectionUnit, lineWidth) + "\n")
+			body.WriteString(renderConnectionDetails(value, lineWidth) + "\n")
 		}
 	}
 	if len(ids) == 0 {
@@ -2948,9 +2933,9 @@ func (m Model) renderConnectionsView(title string) string {
 	filterInput.Placeholder = "输入过滤词"
 	filterInput.Width = connectionFilterInputWidth(m.width)
 	filterLine := fmt.Sprintf("过滤  %s", filterInput.View())
-	controls := "u累计单位(" + unit + ") ↑/↓滚动 /过滤 c清除 Esc返回 Ctrl+C退出"
+	controls := "↑/↓滚动 /过滤 c清除 Esc返回 Ctrl+C退出"
 	if m.input.Focused() {
-		controls = "输入过滤 Enter/Esc列表 Ctrl+U清空  累计" + unit
+		controls = "输入过滤 Enter/Esc列表 Ctrl+U清空"
 	}
 	footerText := fmt.Sprintf("%s | 匹配 %d/%d | %s", controls, len(ids), len(m.connections), state)
 	if m.connectionFinished {
@@ -2972,7 +2957,7 @@ func renderConnectionRates(rate app.TrafficRate, style lipgloss.Style) string {
 	return download + "  " + upload
 }
 
-func renderConnectionDetails(value app.Connection, unit connectionTrafficUnit, width int) string {
+func renderConnectionDetails(value app.Connection, width int) string {
 	const (
 		separator     = " | "
 		indent        = "  "
@@ -2980,9 +2965,8 @@ func renderConnectionDetails(value app.Connection, unit connectionTrafficUnit, w
 		downloadLabel = " ↓ "
 	)
 	detailsWidth := width - len(indent) - 2*len(separator)
-	countWidth := max(10, (detailsWidth-lipgloss.Width(uploadLabel+downloadLabel)-2)/2)
-	counts := uploadLabel + tuiFormatConnectionBytes(value.Upload, unit, countWidth) +
-		downloadLabel + tuiFormatConnectionBytes(value.Download, unit, countWidth)
+	counts := uploadLabel + tuiFormatConnectionBytes(value.Upload) +
+		downloadLabel + tuiFormatConnectionBytes(value.Download)
 	remaining := detailsWidth - lipgloss.Width(counts)
 	rule := tuiConnectionRule(value)
 	chain := emptyTUIDash(strings.Join(value.Chains, " -> "))
@@ -3115,25 +3099,23 @@ func tuiConnectionRule(value app.Connection) string {
 	return emptyTUIDash(rule)
 }
 
-func connectionTrafficUnitLabel(unit connectionTrafficUnit) string {
-	if unit == connectionTrafficUnitMB {
-		return "MB"
+func tuiFormatConnectionBytes(value int64) string {
+	if value < 1024 {
+		return fmt.Sprintf("%d B", value)
 	}
-	return "KB"
-}
-
-func tuiFormatConnectionBytes(value int64, unit connectionTrafficUnit, width int) string {
-	divisor := 1024.0
-	if unit == connectionTrafficUnitMB {
-		divisor *= 1024
+	units := [...]string{"KB", "MB", "GB", "TB", "PB", "EB"}
+	amount, unit := float64(value)/1024, 0
+	for amount >= 1024 && unit < len(units)-1 {
+		amount /= 1024
+		unit++
 	}
-	amount := float64(value) / divisor
-	label := connectionTrafficUnitLabel(unit)
-	formatted := fmt.Sprintf("%.1f %s", amount, label)
-	if len(formatted) > width {
-		return fmt.Sprintf("%.1e %s", amount, label)
+	// Promote a rounded boundary instead of displaying 1024.00 in the smaller unit.
+	amount = math.Round(amount*100) / 100
+	if amount == 1024 && unit < len(units)-1 {
+		amount = 1
+		unit++
 	}
-	return formatted
+	return fmt.Sprintf("%.2f %s", amount, units[unit])
 }
 
 func tuiFormatConnectionRate(rate *float64) string {

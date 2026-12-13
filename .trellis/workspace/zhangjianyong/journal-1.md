@@ -1034,3 +1034,28 @@ Topics: [.trellis/spec/backend/route-observability.md](../../spec/backend/route-
 ### Status
 
 [OK] **Completed**
+
+
+## Session 36: 实时连接累计上传和下载独立换算单位
+<!-- trellis-session: v=2 fp=e3a1e1be60d3c117 -->
+
+**Date**: 2026-12-13
+**Task**: 实时连接累计上传和下载独立换算单位
+**Branch**: `master`
+
+### Summary
+
+TUI 实时连接宽表和窄屏详情各自按累计字节数选择 B 至 EB，取消该页 u 切换及提示。实时网速和 CLI 输出保持原样。
+Topics: [.trellis/spec/backend/route-observability.md](../../spec/backend/route-observability.md)
+
+### Git Commits
+
+(No commits - planning session)
+
+### Testing
+
+- [OK] 全量测试、竞态检测、go vet、Linux 双架构无 CGO 构建、帮助冒烟和 TUI 静态检查通过。
+
+### Status
+
+[OK] **Completed**

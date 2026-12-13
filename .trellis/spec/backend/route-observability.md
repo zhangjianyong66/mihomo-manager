@@ -46,7 +46,7 @@ type platform.ProxyInspector interface {
 - follow 每秒轮询，以 ID 比较有界上一快照：新增为 `open`，可见字段改变为 `update`，消失为 `closed` 并携带最后快照。事件按 ID 排序；IPC writer 唯一分配从 1 递增的 seq，并以 `done|error` 终止。
 - TUI 通过 `ConnectionRequest.IncludeTraffic` 显式订阅网速。仅在 `includeTraffic=true` 时，每轮差异事件后追加一条 `action=traffic` 事件，即使没有连接变化也发送。事件中的 `traffic.total` 和按 ID 索引的 `traffic.connections` 以 B/s 表示下载与上传速度。CLI 默认流仍只有三种连接动作。
 - daemon 复用一次 `/connections` 快照，以 `downloadTotal`、`uploadTotal` 和每条连接的累计量分别计算增量，除以实际采样秒数。总速包括采样间结束的短连接，过滤不影响总速。新连接、缺失计数、计数回退或 Core 更换时相应速度待采样，显示 `—`，只有有效的零增量显示 `0 B/s`。旧 daemon 无网速事件时继续展示连接。
-- TUI 只保留当前活动 map、最新速率和最多 20 条关闭提示。进入页面创建派生 context，离页取消订阅，按订阅代次忽略迟到消息，流结束清空速率。`Update` 通过单一 reducer 处理事件，`View` 只排序和渲染。网速按 1024 自动换算，`u` 仅切换累计流量单位。
+- TUI 只保留当前活动 map、最新速率和最多 20 条关闭提示。进入页面创建派生 context，离页取消订阅，按订阅代次忽略迟到消息，流结束清空速率。`Update` 通过单一 reducer 处理事件，`View` 只排序和渲染。网速按 1024 自动换算。宽表和窄屏详情中的累计上传、下载分别按 1024 自动换算，B 显示整数，KB 至 EB 保留两位小数，舍入到 1024 时进位。实时连接页不再用 `u` 切换单位。
 - mihomo listener 从活动 legacy 配置读取 mixed/http/socks port；GNOME 由 daemon 受控执行 `gsettings get`，CLI env 由客户端进程读取 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY` 及小写形式。
 - Darwin 不实现系统代理读写，system proxy inspector/configurator 返回 typed `platform.ErrUnsupported`，状态展示“macOS 系统代理暂不支持”，且不得执行 `gsettings` 或 `networksetup`；Bash 环境代理能力不扩展到 Zsh。
 - endpoint 在 `internal/platform` 投影为 scheme/host/port 后才进入 DTO；userinfo、path、query、fragment 永不保留。HTTP/HTTPS source 只匹配 http/mixed，SOCKS/ALL_PROXY 只匹配 socks/mixed，host 必须为等价 loopback 且端口相同。

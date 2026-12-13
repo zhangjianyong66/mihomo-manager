@@ -8,8 +8,8 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 35
-- **Last Active**: 2026-12-12
+- **Total Sessions**: 36
+- **Last Active**: 2026-12-13
 <!-- @@@/auto:current-status -->
 
 ---
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~1036 | Active |
+| `journal-1.md` | ~1061 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 36 | 2026-12-13 | 实时连接累计上传和下载独立换算单位 | - | `master` |
 | 35 | 2026-12-12 | 实时连接页展示 Core 总速和单连接网速 | - | `master` |
 | 34 | 2026-12-06 | CLI 实时连接显示域名和目标 IP | - | `master` |
 | 33 | 2026-12-06 | 手动断开当前 Core 全部连接 | - | `master` |
