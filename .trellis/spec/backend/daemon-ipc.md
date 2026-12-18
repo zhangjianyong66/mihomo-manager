@@ -227,7 +227,7 @@ IPC 为 `GET /v1/mode?profileId=...` 与 `PUT /v1/mode`；PUT body 固定为 `pr
 
 ### 1. Scope / Trigger
 
-修改 `app.DaemonService.Restart`、systemd/launchd controller、`mm daemon restart` 或 TUI“重启全部”时适用。目标是让已安装的新 `mm` 在用户明确触发后安全替换旧 daemon，同时保持 Core 的目标状态；daemon 不得通过新 IPC 重启自身。
+修改 `app.DaemonService.Restart`、systemd/launchd controller、`mm daemon restart` 或 TUI“重启全部”时适用。手动重启成功后 daemon 和 Core 必须同时运行。daemon 不通过 IPC 重启自身。
 
 ### 2. Signatures
 
@@ -255,8 +255,8 @@ CLI 为 `mm daemon restart [--output table|json]`；TUI“服务管理”分别�
 ### 3. Contracts
 
 - 事务由仍存活的 CLI/TUI 客户端执行：旧 daemon capability 负责 Core stop，新旧 daemon 都只通过现有 `/v1/status` 与 `/v1/core/*` 握手；systemd adapter 只执行 `systemctl --user restart mm.service`，保持 `mm.socket` active。
-- 任何副作用前必须确认 controller 的 `backend`、`ready`、`managed` 有效：systemd 要求两个 unit active，launchd 要求固定 job 已加载且 running；不得通过 PID 信号、进程名扫描、sudo、linger 或 system service 接管前台 daemon。
-- Core 目标矩阵：running -> running，stopped -> stopped，degraded/failed -> 尝试干净 running，starting/stopping -> 冲突且零副作用。需停止时必须通过 capability stop 并再次读取 `/v1/status` 确认 stopped。
+- 先检查 systemd 或 launchd 可用、已安装且受管。运行中要求 ready。服务已停止时先检查 daemon 锁，避免接管前台实例，再调用 Start 并握手，跳过二次重启。握手后和最终验证时均要求后台服务 ready。
+- Core 从 running、stopped、degraded 或 failed 均转为 running。已停止时跳过 stop，其他三种先停止。重启现有 daemon 前复核同一实例的 Core 已停止。starting/stopping 在预检拒绝。
 - 新 daemon 只有在协议握手成功，且 PID 与 startedAt 都不同于旧实例后才算更换成功；随后恢复 Core 并再次验证 daemon 身份、Core 目标状态及 systemd service/socket 状态。
 - 默认前向事务 40 秒、新 daemon ready 10 秒、轮询 200ms；发生副作用后的失败使用独立 15 秒 context 启动 socket、等待兼容 daemon 并恢复 Core。恢复成功仍返回原失败，partial result 固定放入 `app.Error.Details["restart"]`。
 - TUI 确认前 Esc 零副作用；执行开始后 Esc/q/Ctrl+C 不取消事务，页面按 typed phase 展示预检、停止 Core、重启 daemon、等待握手、恢复 Core、验证与必要的自动恢复。
@@ -265,7 +265,7 @@ CLI 为 `mm daemon restart [--output table|json]`；TUI“服务管理”分别�
 
 | 条件 | code / 分类 | 必须行为 |
 |---|---|---|
-| systemd user 不可用、service/socket inactive | `DAEMON_RESTART_PREFLIGHT_FAILED` / daemon_unavailable | 零启停调用，提示前台 daemon 不受支持 |
+| 后台管理器不可用或运行中的服务不完整 | `DAEMON_RESTART_PREFLIGHT_FAILED` / daemon_unavailable | 零启停调用 |
 | unit 缺失、摘要无效或非受管 | `DAEMON_RESTART_PREFLIGHT_FAILED` / conflict | 零副作用，不覆盖或接管 unit |
 | Core starting/stopping | `DAEMON_RESTART_CORE_BUSY` / conflict | 零副作用，退出码 4 |
 | Core stop 后复核非 stopped 或 daemon 身份并发变化 | conflict | 不执行 systemd restart；有副作用时进入恢复 |
@@ -276,7 +276,7 @@ CLI 为 `mm daemon restart [--output table|json]`；TUI“服务管理”分别�
 ### 5. Good / Base / Bad Cases
 
 - Good：旧 daemon/Core running，Core 经 capability 停止；service 重启后 PID/startedAt 均变化，新 daemon 协议兼容，Core 恢复 running，TUI 保持运行。
-- Base：旧 Core stopped，事务不调用 Core stop/start，只替换 daemon 并保持 stopped；安装器升级策略不因此自动中断 running Core。
+- Base：旧 Core stopped 时在握手后启动 Core，档案为空时使用活动档案。此行为替代旧版保留停止状态的约定（见 `9a422a7`），不改变安装器升级策略。
 - Bad：把 socket active 当成 service active、只校验 PID、让 daemon IPC handler 调用 `systemctl restart`，或协议不兼容后回退 `pkill`/直连 mihomo；均禁止发布。
 
 ### 6. Tests Required

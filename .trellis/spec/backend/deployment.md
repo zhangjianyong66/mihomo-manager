@@ -63,7 +63,7 @@ make install
 - launchd controller 只操作固定 `gui/<uid>/<label>`；GUI 登录域不可用时保留已校验 plist 并提示前台运行，不切换到 system domain。已加载升级只更新磁盘 plist，不自动重启运行中的 job。
 - 一键安装在正式 `mm` 发布后调用 `daemon enable/start/status`。本次新建配置且 daemon 可用时自动执行 `migrate apply`；已有配置只提示 `migrate plan/apply`。
 - 升级前通过旧 `mm daemon status --output json` 探测 core，并在 stop 前再次核对：只有 core stopped 才允许重启 daemon 加载新二进制，running/starting/degraded/未知状态均保持现有进程。
-- 用户可在升级后显式执行 `mm daemon restart` 或使用 TUI“重启全部”加载新 daemon。该手动事务只接受 backend 明确为 `systemd|launchd`、摘要有效且 `ready=true` 的受管后台资产，会按原 Core 状态停止、重启 daemon、握手和恢复；前台 daemon、未知 backend 或后台服务管理器不可用时均在副作用前拒绝。
+- 用户可显式执行 `mm daemon restart` 或使用 TUI“重启全部”加载新 daemon。受管 daemon 已停止时直接启动，手动操作成功后 Core 必须运行。安装器继续独立使用 stop/start。详见 [组合重启契约](daemon-ipc.md)。
 - 手动组合重启不改变安装器的无人值守策略：安装器仍不得为了加载新二进制而中断 running/degraded/未知 Core，也不得自动调用组合重启。
 
 ## 状态与卸载

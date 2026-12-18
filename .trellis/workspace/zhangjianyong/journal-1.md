@@ -1059,3 +1059,24 @@ Topics: [.trellis/spec/backend/route-observability.md](../../spec/backend/route-
 ### Status
 
 [OK] **Completed**
+
+
+## Session 37: 手动重启全部确保 daemon 和 Core 同时运行
+<!-- trellis-session: v=2 fp=1476e1255f3c8bc7 -->
+
+**Date**: 2026-12-18
+**Task**: 手动重启全部确保 daemon 和 Core 同时运行
+**Branch**: `master`
+
+### Summary
+
+菜单和命令行支持受管 daemon 冷启动，Core 已停止也会启动。安装器策略不变。全量测试、vet、四平台构建通过，Linux 实测三种初态及 7890 代理 HTTP 204。
+Topics: [.trellis/spec/backend/daemon-ipc.md](../../spec/backend/daemon-ipc.md)
+
+### Git Commits
+
+(No commits - planning session)
+
+### Status
+
+[OK] **Completed**

@@ -61,6 +61,7 @@ type DaemonService struct {
 	Controller DaemonController
 	Core       DaemonCoreController
 
+	lockPath        string
 	restartTimeout  time.Duration
 	readyTimeout    time.Duration
 	recoveryTimeout time.Duration

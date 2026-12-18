@@ -99,7 +99,7 @@ func newDaemonCommand(deps Dependencies) *cobra.Command {
 			},
 		})
 	})
-	restart := &cobra.Command{Use: "restart", Short: "重启 daemon 并按原状态恢复 Core", Args: noArgs}
+	restart := &cobra.Command{Use: "restart", Short: "启动或重启受管 daemon 和 Core，确保两者运行", Args: noArgs}
 	addDaemonOutput(restart, func(cmd *cobra.Command) error {
 		if deps.Daemon == nil {
 			return &app.Error{Code: app.ErrorCodeInternal, Message: "daemon 服务未配置"}
@@ -112,12 +112,16 @@ func newDaemonCommand(deps Dependencies) *cobra.Command {
 			Kind: "DaemonRestart",
 			Data: func(bool) any { return value },
 			Table: func(w io.Writer, _ bool) error {
+				if value.PreviousDaemonPID == 0 {
+					_, err := fmt.Fprintf(w, "daemon 已启动，PID: %d\ndaemon 启动时间: %s\nCore 状态: %s -> %s\n自动恢复: %s\n", value.DaemonPID, value.StartedAt.Format(time.RFC3339Nano), value.PreviousCoreState, value.CoreState, recoveryLabel(value))
+					return err
+				}
 				_, err := fmt.Fprintf(w,
-					"daemon PID: %d -> %d\ndaemon 启动时间: %s -> %s\nCore 状态: %s -> %s\ndaemon 已更换: %s\nCore 已恢复: %s\n自动恢复: %s\n",
+					"daemon PID: %d -> %d\ndaemon 启动时间: %s -> %s\nCore 状态: %s -> %s\ndaemon 已更换: %s\nCore 已运行: %s\n自动恢复: %s\n",
 					value.PreviousDaemonPID, value.DaemonPID,
 					value.PreviousStartedAt.Format(time.RFC3339Nano), value.StartedAt.Format(time.RFC3339Nano),
 					value.PreviousCoreState, value.CoreState,
-					boolLabel(value.DaemonRestarted), coreRestoreLabel(value), recoveryLabel(value),
+					boolLabel(value.DaemonRestarted), boolLabel(value.CoreRestored), recoveryLabel(value),
 				)
 				return err
 			},
@@ -168,13 +172,6 @@ func recoveryLabel(value app.DaemonRestartResult) string {
 		return "成功"
 	}
 	return "失败"
-}
-
-func coreRestoreLabel(value app.DaemonRestartResult) string {
-	if value.PreviousCoreState == "stopped" {
-		return "无需"
-	}
-	return boolLabel(value.CoreRestored)
 }
 
 func addDaemonOutput(command *cobra.Command, run func(*cobra.Command) error) {

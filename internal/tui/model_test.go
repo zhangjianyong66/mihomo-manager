@@ -231,7 +231,7 @@ func TestDaemonRestartConfirmationCancelsWithoutSideEffects(t *testing.T) {
 	if command != nil || fake.restartCalls != 0 || model.actionCtx != "daemon_restart_confirm" {
 		t.Fatalf("confirmation should be side-effect free: command=%v calls=%d model=%+v", command != nil, fake.restartCalls, model)
 	}
-	for _, want := range []string{"代理连接会短暂中断", "测速历史", "Enter 确认重启", "Esc 取消"} {
+	for _, want := range []string{"已停止的服务也会启动", "代理连接会短暂中断", "测速历史", "Enter 确认重启", "Esc 取消"} {
 		if !strings.Contains(model.View(), want) {
 			t.Fatalf("confirmation missing %q: %s", want, model.View())
 		}
@@ -255,7 +255,7 @@ func TestDaemonRestartStreamsProgressLocksKeysAndShowsResult(t *testing.T) {
 		},
 		restartResult: app.DaemonRestartResult{
 			PreviousDaemonPID: 100, DaemonPID: 200, PreviousStartedAt: oldTime, StartedAt: newTime,
-			PreviousCoreState: domain.CoreStateStopped, CoreState: domain.CoreStateStopped, DaemonRestarted: true,
+			PreviousCoreState: domain.CoreStateStopped, CoreState: domain.CoreStateRunning, CoreRestored: true, DaemonRestarted: true,
 		},
 	}
 	model := New(fake)
@@ -284,7 +284,7 @@ func TestDaemonRestartStreamsProgressLocksKeysAndShowsResult(t *testing.T) {
 		t.Fatalf("restart did not finish: calls=%d model=%+v", fake.restartCalls, model)
 	}
 	view := model.View()
-	for _, want := range []string{"重启全部完成", "daemon PID: 100 -> 200", "Core 状态: stopped -> stopped", "daemon 已更换: 是"} {
+	for _, want := range []string{"重启全部完成", "daemon PID: 100 -> 200", "Core 状态: stopped -> running", "daemon 已更换: 是"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("result missing %q: %s", want, view)
 		}
@@ -302,7 +302,7 @@ func TestDaemonRestartRecoveryResultDoesNotClaimFullSuccess(t *testing.T) {
 	next, _ := model.Update(daemonRestartEvent{done: true, result: result, err: &app.Error{Code: app.ErrorCodeUpstreamFailure, Message: "恢复阶段失败"}})
 	model = next.(Model)
 	view := model.View()
-	for _, want := range []string{"组合重启异常，服务已恢复", "自动恢复: 成功", "失败阶段: 恢复 Core"} {
+	for _, want := range []string{"组合重启异常，服务已恢复", "自动恢复: 成功", "失败阶段: 启动 Core"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("recovery result missing %q: %s", want, view)
 		}
@@ -316,7 +316,7 @@ func TestDaemonRestartConfirmationWrapsOnNarrowTerminal(t *testing.T) {
 	model.width = 32
 	view := model.View()
 	for _, line := range strings.Split(view, "\n") {
-		if strings.Contains(line, "重启全部会先停止") || strings.Contains(line, "代理连接会短暂") || strings.Contains(line, "Core 内存状态") {
+		if strings.Contains(line, "将重启管理服务") || strings.Contains(line, "代理连接会短暂") || strings.Contains(line, "Core 内存状态") {
 			if lipgloss.Width(line) > model.width-4 {
 				t.Fatalf("confirmation line overflowed: width=%d line=%q", lipgloss.Width(line), line)
 			}

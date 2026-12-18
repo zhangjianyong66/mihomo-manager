@@ -340,7 +340,7 @@ func (c *InteractiveCapabilities) RestartDaemon(context.Context, DaemonRestartPr
 
 ### 3. Contracts
 
-- CLI 成功 kind 固定为 `DaemonRestart`，table/json 均展示旧/新 daemon PID、旧/最终 Core 状态、daemon 是否更换、Core 是否恢复和自动恢复结论。
+- CLI 成功 kind 固定为 `DaemonRestart`。CLI 与 TUI 区分启动与替换，展示 Core 前后状态。冷启动 JSON 保留零值旧 PID 和时间、`daemonRestarted=false`。两条路径成功时均有 `coreState=running` 和 `coreRestored=true`。
 - 应用失败只要存在部分结果，就在 JSON error `details.restart` 中输出同一个 typed result；table 错误消息必须说明失败阶段、恢复结论及 `mm daemon status`/`mm core status` 等可执行提示。
 - TUI 菜单固定区分“重启 Core”和“重启全部”。后者先进入确认页，再由 `tea.Cmd` 启动事务；callback 经有界 channel 转为消息，`Update`/`View` 不直接执行 systemctl 或 IPC。
 - TUI 执行页按 `DaemonRestartPhase` 枚举投影，Esc/q/Ctrl+C 均被消费；恢复成功仍显示“组合重启异常，服务已恢复”，不得展示为完整成功。

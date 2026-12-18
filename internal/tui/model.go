@@ -3416,7 +3416,7 @@ func (m Model) renderDaemonRestartConfirm(title string) string {
 	if width < 20 {
 		width = 20
 	}
-	warning := wrapDisplayText("重启全部会先停止 Core，再重启 mihomo-manager daemon，并按当前状态恢复 Core。代理连接会短暂中断，测速历史、实时连接等 Core 内存状态会丢失。", width)
+	warning := wrapDisplayText("将重启管理服务 daemon 和 Mihomo Core。已停止的服务也会启动。", width) + "\n" + wrapDisplayText("代理连接会短暂中断，测速历史和实时连接会丢失。", width)
 	footer := fitFooter("Enter 确认重启  Esc 取消", m.width)
 	return fmt.Sprintf("%s\n\n服务管理 / 重启全部\n%s\n\n%s", title, warning, footer)
 }
@@ -3474,16 +3474,21 @@ func formatDaemonRestartResult(result app.DaemonRestartResult, err error) string
 	var body strings.Builder
 	switch {
 	case err == nil:
-		body.WriteString("重启全部完成\n")
+		body.WriteString("重启全部完成\n管理服务 daemon 和 Mihomo Core 均已运行\n")
 	case result.RecoverySucceeded:
 		body.WriteString("组合重启异常，服务已恢复\n")
 	default:
 		body.WriteString("组合重启失败，服务状态需要复核\n")
 	}
-	body.WriteString(fmt.Sprintf("daemon PID: %d -> %d\n", result.PreviousDaemonPID, result.DaemonPID))
-	body.WriteString(fmt.Sprintf("Core 状态: %s -> %s\n", result.PreviousCoreState, result.CoreState))
-	body.WriteString("daemon 已更换: " + tuiBoolLabel(result.DaemonRestarted) + "\n")
-	body.WriteString("Core 已恢复: " + tuiCoreRestoreLabel(result) + "\n")
+	if result.PreviousDaemonPID != 0 {
+		body.WriteString(fmt.Sprintf("daemon PID: %d -> %d\n", result.PreviousDaemonPID, result.DaemonPID))
+		body.WriteString("daemon 已更换: " + tuiBoolLabel(result.DaemonRestarted) + "\n")
+	} else if result.DaemonPID != 0 {
+		fmt.Fprintf(&body, "daemon 已启动，PID: %d\n", result.DaemonPID)
+	}
+	if result.PreviousCoreState != "" {
+		body.WriteString(fmt.Sprintf("Core 状态: %s -> %s\n", result.PreviousCoreState, result.CoreState))
+	}
 	if result.RecoveryAttempted {
 		body.WriteString("自动恢复: ")
 		if result.RecoverySucceeded {
@@ -3526,11 +3531,11 @@ func daemonRestartPhaseLabel(phase app.DaemonRestartPhase) string {
 	case app.DaemonRestartPhaseStopCore:
 		return "停止 Core"
 	case app.DaemonRestartPhaseRestartDaemon:
-		return "重启 daemon"
+		return "启动或重启 daemon"
 	case app.DaemonRestartPhaseWaitDaemon:
 		return "等待握手"
 	case app.DaemonRestartPhaseRestoreCore:
-		return "恢复 Core"
+		return "启动 Core"
 	case app.DaemonRestartPhaseVerify:
 		return "最终验证"
 	case app.DaemonRestartPhaseRecover:
@@ -3545,13 +3550,6 @@ func tuiBoolLabel(value bool) string {
 		return "是"
 	}
 	return "否"
-}
-
-func tuiCoreRestoreLabel(result app.DaemonRestartResult) string {
-	if result.PreviousCoreState == domain.CoreStateStopped {
-		return "无需"
-	}
-	return tuiBoolLabel(result.CoreRestored)
 }
 
 func wrapDisplayText(value string, width int) string {

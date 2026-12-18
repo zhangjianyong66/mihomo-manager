@@ -3,11 +3,14 @@ package app
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/zhangjianyong66/mihomo-manager/internal/domain"
+	"github.com/zhangjianyong66/mihomo-manager/internal/platform"
 )
 
 type restartStatusResponse struct {
@@ -49,6 +52,7 @@ func (f *fakeRestartCore) CoreAction(_ context.Context, _ string, action string)
 
 type fakeRestartController struct {
 	result       DaemonControlResult
+	afterStart   *DaemonControlResult
 	statusErr    error
 	restartErr   error
 	startErr     error
@@ -69,6 +73,9 @@ func (f *fakeRestartController) Disable(context.Context) (DaemonControlResult, e
 }
 func (f *fakeRestartController) Start(context.Context) (DaemonControlResult, error) {
 	f.startCalls++
+	if f.afterStart != nil {
+		f.result = *f.afterStart
+	}
 	return f.result, f.startErr
 }
 func (f *fakeRestartController) Stop(context.Context) (DaemonControlResult, error) {
@@ -111,7 +118,7 @@ func TestDaemonRestart_CoreStateMatrix(t *testing.T) {
 		wantPhases  []DaemonRestartPhase
 	}{
 		{state: domain.CoreStateRunning, final: domain.CoreStateRunning, wantActions: []string{"stop", "start"}, wantPhases: []DaemonRestartPhase{DaemonRestartPhasePreflight, DaemonRestartPhaseStopCore, DaemonRestartPhaseRestartDaemon, DaemonRestartPhaseWaitDaemon, DaemonRestartPhaseRestoreCore, DaemonRestartPhaseVerify}},
-		{state: domain.CoreStateStopped, final: domain.CoreStateStopped, wantPhases: []DaemonRestartPhase{DaemonRestartPhasePreflight, DaemonRestartPhaseRestartDaemon, DaemonRestartPhaseWaitDaemon, DaemonRestartPhaseVerify}},
+		{state: domain.CoreStateStopped, final: domain.CoreStateRunning, wantActions: []string{"start"}, wantPhases: []DaemonRestartPhase{DaemonRestartPhasePreflight, DaemonRestartPhaseRestartDaemon, DaemonRestartPhaseWaitDaemon, DaemonRestartPhaseRestoreCore, DaemonRestartPhaseVerify}},
 		{state: domain.CoreStateDegraded, final: domain.CoreStateRunning, wantActions: []string{"stop", "start"}, wantPhases: []DaemonRestartPhase{DaemonRestartPhasePreflight, DaemonRestartPhaseStopCore, DaemonRestartPhaseRestartDaemon, DaemonRestartPhaseWaitDaemon, DaemonRestartPhaseRestoreCore, DaemonRestartPhaseVerify}},
 		{state: domain.CoreStateFailed, final: domain.CoreStateRunning, wantActions: []string{"stop", "start"}, wantPhases: []DaemonRestartPhase{DaemonRestartPhasePreflight, DaemonRestartPhaseStopCore, DaemonRestartPhaseRestartDaemon, DaemonRestartPhaseWaitDaemon, DaemonRestartPhaseRestoreCore, DaemonRestartPhaseVerify}},
 	}
@@ -176,7 +183,7 @@ func TestDaemonRestart_PreflightRejectsUnavailableOrUnmanagedBackend(t *testing.
 		{name: "unmanaged", result: DaemonControlResult{Backend: "systemd", Ready: true, Installed: true, Available: true, ServiceActive: true, SocketActive: true}},
 		{name: "backend missing", result: DaemonControlResult{Ready: true, Installed: true, Managed: true, Available: true, ServiceActive: true, SocketActive: true}},
 		{name: "backend unsupported", result: DaemonControlResult{Backend: "other", Ready: true, Installed: true, Managed: true, Available: true}},
-		{name: "systemd not ready", result: DaemonControlResult{Backend: "systemd", Installed: true, Managed: true, Available: true, SocketActive: true}},
+		{name: "systemd service without socket", result: DaemonControlResult{Backend: "systemd", Installed: true, Managed: true, Available: true, ServiceActive: true}},
 		{name: "launchd not ready", result: DaemonControlResult{Backend: "launchd", Installed: true, Managed: true, Available: true, ServiceActive: true}},
 	}
 	for _, tt := range tests {
@@ -202,7 +209,7 @@ func TestDaemonRestart_AcceptsReadyLaunchd(t *testing.T) {
 		{status: daemonStatus(100, oldTime, domain.CoreStateStopped)},
 		{status: daemonStatus(100, oldTime, domain.CoreStateStopped)},
 		{status: daemonStatus(200, newTime, domain.CoreStateStopped)},
-		{status: daemonStatus(200, newTime, domain.CoreStateStopped)},
+		{status: daemonStatus(200, newTime, domain.CoreStateRunning)},
 	}}
 	controller := &fakeRestartController{result: DaemonControlResult{
 		Backend: "launchd", Ready: true, Installed: true, Managed: true, Available: true,
@@ -212,7 +219,7 @@ func TestDaemonRestart_AcceptsReadyLaunchd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !result.DaemonRestarted || result.CoreState != domain.CoreStateStopped || controller.restartCalls != 1 {
+	if !result.DaemonRestarted || result.CoreState != domain.CoreStateRunning || controller.restartCalls != 1 {
 		t.Fatalf("unexpected launchd restart: result=%+v controller=%+v", result, controller)
 	}
 }
@@ -328,7 +335,7 @@ func TestDaemonRestart_RequiresBothPIDAndStartedAtToChange(t *testing.T) {
 		{status: daemonStatus(100, oldTime, domain.CoreStateStopped)},
 		{status: daemonStatus(100, oldTime.Add(time.Minute), domain.CoreStateStopped)},
 		{status: daemonStatus(100, oldTime.Add(time.Minute), domain.CoreStateStopped)},
-		{status: daemonStatus(100, oldTime.Add(time.Minute), domain.CoreStateStopped)},
+		{status: daemonStatus(100, oldTime.Add(time.Minute), domain.CoreStateRunning)},
 	}}
 	core := &fakeRestartCore{}
 	controller := &fakeRestartController{result: managedActiveControl()}
@@ -357,5 +364,45 @@ func TestDaemonRestart_ProtocolMismatchStopsRecoveryBeforeCoreAction(t *testing.
 	}
 	if len(core.actions) != 0 || controller.startCalls != 1 {
 		t.Fatalf("protocol mismatch should not control Core: core=%v controller=%+v", core.actions, controller)
+	}
+}
+
+func TestDaemonRestartColdStart(t *testing.T) {
+	for _, backend := range []string{"systemd", "launchd"} {
+		t.Run(backend, func(t *testing.T) {
+			now := time.Now()
+			ready := managedActiveControl()
+			ready.Backend = backend
+			ready.SocketActive = backend == "systemd"
+			controller := &fakeRestartController{result: DaemonControlResult{Backend: backend, Installed: true, Managed: true, Available: true}, afterStart: &ready}
+			client := &fakeRestartStatusClient{responses: []restartStatusResponse{{status: daemonStatus(200, now, domain.CoreStateStopped)}, {status: daemonStatus(200, now, domain.CoreStateRunning)}}}
+			core := &fakeRestartCore{}
+			service := newRestartService(client, core, controller)
+			service.lockPath = filepath.Join(t.TempDir(), "daemon.lock")
+			lock, err := platform.AcquireFileLock(service.lockPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = service.Restart(context.Background(), nil)
+			if err == nil || controller.startCalls != 0 || client.calls != 0 || len(core.actions) != 0 {
+				t.Fatal("foreground instance not protected")
+			}
+			if err := lock.Close(); err != nil {
+				t.Fatal(err)
+			}
+			result, err := service.Restart(context.Background(), nil)
+			if err != nil || result.DaemonRestarted || result.PreviousDaemonPID != 0 || result.DaemonPID != 200 || !result.CoreRestored || controller.startCalls != 1 || controller.restartCalls != 0 || !reflect.DeepEqual(core.actions, []string{"start"}) {
+				t.Fatalf("cold start: %+v %+v %v %v", result, controller, core.actions, err)
+			}
+		})
+	}
+}
+
+func TestRestartPortConflictPreservesCause(t *testing.T) {
+	cause := &Error{Code: "PORT_CONFLICT", Message: "端口 7890 已被占用", Details: map[string]any{"port": 7890}}
+	err := daemonRestartFailure(DaemonRestartPhaseRestoreCore, DaemonRestartResult{RecoveryAttempted: true}, cause, false, cause)
+	var got *Error
+	if !errors.As(err, &got) || got.Code != cause.Code || !strings.Contains(got.Message, cause.Message) || got.Details["port"] != 7890 {
+		t.Fatalf("lost cause: %v", err)
 	}
 }

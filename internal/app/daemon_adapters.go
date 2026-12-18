@@ -20,6 +20,7 @@ import (
 
 func NewDaemonService(paths config.ManagerPaths) *DaemonService {
 	return &DaemonService{
+		lockPath:   paths.Lock,
 		Client:     daemonIPCClient{client: ipc.NewClient(paths.Socket)},
 		Runner:     localDaemonRunner{paths: paths},
 		Controller: newDaemonController(paths),

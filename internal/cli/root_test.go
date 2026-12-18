@@ -193,7 +193,9 @@ func TestDaemonRestartTableAndJSONUseSharedResult(t *testing.T) {
 	}
 	for _, format := range []string{"table", "json"} {
 		t.Run(format, func(t *testing.T) {
-			client := &sequenceDaemonClient{statuses: []app.DaemonStatus{status(100, oldTime), status(100, oldTime), status(200, newTime), status(200, newTime)}}
+			final := status(200, newTime)
+			final.Core.State = "running"
+			client := &sequenceDaemonClient{statuses: []app.DaemonStatus{status(100, oldTime), status(100, oldTime), status(200, newTime), final}}
 			service := &app.DaemonService{
 				Client: client, Core: &fakeDaemonCore{},
 				Controller: fakeDaemonController{result: app.DaemonControlResult{Backend: "systemd", Ready: true, Installed: true, Managed: true, Available: true, Active: true, ServiceActive: true, SocketActive: true}},
@@ -204,12 +206,12 @@ func TestDaemonRestartTableAndJSONUseSharedResult(t *testing.T) {
 				t.Fatalf("unexpected restart result: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 			}
 			if format == "json" {
-				for _, want := range []string{`"kind":"DaemonRestart"`, `"previousDaemonPid":100`, `"daemonPid":200`, `"daemonRestarted":true`} {
+				for _, want := range []string{`"kind":"DaemonRestart"`, `"previousDaemonPid":100`, `"daemonPid":200`, `"daemonRestarted":true`, `"coreRestored":true`, `"coreState":"running"`} {
 					if !strings.Contains(stdout.String(), want) {
 						t.Fatalf("json missing %q: %s", want, stdout.String())
 					}
 				}
-			} else if !strings.Contains(stdout.String(), "daemon PID: 100 -> 200") || !strings.Contains(stdout.String(), "Core 状态: stopped -> stopped") {
+			} else if !strings.Contains(stdout.String(), "daemon PID: 100 -> 200") || !strings.Contains(stdout.String(), "Core 状态: stopped -> running") {
 				t.Fatalf("unexpected table: %s", stdout.String())
 			}
 		})

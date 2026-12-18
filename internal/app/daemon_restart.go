@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/zhangjianyong66/mihomo-manager/internal/domain"
+	"github.com/zhangjianyong66/mihomo-manager/internal/platform"
 )
 
 type DaemonRestartPhase string
@@ -75,12 +76,6 @@ func (s *DaemonService) Restart(ctx context.Context, progress DaemonRestartProgr
 	defer cancel()
 
 	emitDaemonRestartProgress(progress, DaemonRestartPhasePreflight, "检查 daemon、后台服务管理器与 Core 状态")
-	previous, err := s.Client.Status(operationCtx)
-	if err != nil {
-		return result, daemonRestartFailure(DaemonRestartPhasePreflight, result, err, false, nil)
-	}
-	result = restartResultFromStatus(previous)
-
 	control, err := s.Controller.Status(operationCtx)
 	if err != nil {
 		return result, daemonRestartFailure(DaemonRestartPhasePreflight, result, err, false, nil)
@@ -93,92 +88,117 @@ func (s *DaemonService) Restart(ctx context.Context, progress DaemonRestartProgr
 		err = &Error{Category: ErrorCategoryConflict, Code: ErrorCodeDaemonRestartPreflight, Message: "daemon 后台服务不是完整的受管资产，已拒绝组合重启"}
 		return result, daemonRestartFailure(DaemonRestartPhasePreflight, result, err, false, nil)
 	}
-	if !daemonControlReady(control) {
-		err = &Error{Category: ErrorCategoryDaemonUnavailable, Code: ErrorCodeDaemonRestartPreflight, Message: "受管 daemon 后台服务必须处于就绪状态"}
+	if control.Backend != "systemd" && control.Backend != "launchd" || control.ServiceActive && !control.Ready {
+		err = &Error{Category: ErrorCategoryDaemonUnavailable, Code: ErrorCodeDaemonRestartPreflight, Message: "受管 daemon 后台服务状态异常"}
 		return result, daemonRestartFailure(DaemonRestartPhasePreflight, result, err, false, nil)
 	}
 
-	previousState := domain.CoreState(previous.Core.State)
-	if err := previousState.Validate(); err != nil {
-		appErr := &Error{Category: ErrorCategoryConflict, Code: ErrorCodeDaemonRestartPreflight, Message: "Core 状态不可识别，已拒绝组合重启", Err: err}
-		return result, daemonRestartFailure(DaemonRestartPhasePreflight, result, appErr, false, nil)
-	}
-	if previousState == domain.CoreStateStarting || previousState == domain.CoreStateStopping {
-		appErr := &Error{Category: ErrorCategoryConflict, Code: ErrorCodeDaemonRestartCoreBusy, Message: "Core 正在切换状态，请稍后重试"}
-		return result, daemonRestartFailure(DaemonRestartPhasePreflight, result, appErr, false, nil)
-	}
-	targetRunning := previousState != domain.CoreStateStopped
-	profileID := previous.Core.ProfileID
-	sideEffects := false
-
-	if targetRunning {
-		emitDaemonRestartProgress(progress, DaemonRestartPhaseStopCore, "停止 Core 并复核状态")
-		sideEffects = true
-		if err := s.Core.CoreAction(operationCtx, profileID, "stop"); err != nil {
-			return s.failAndRecover(operationCtx, progress, DaemonRestartPhaseStopCore, result, profileID, targetRunning, sideEffects, err)
+	var previous *DaemonStatus
+	var profileID string
+	if !control.ServiceActive {
+		// Querying status on an active systemd socket would itself start the daemon.
+		// Check the shared lock first so we never take over a foreground instance.
+		lock, lockErr := platform.AcquireFileLock(s.lockPath)
+		if lockErr == nil {
+			lockErr = lock.Close()
 		}
-	}
+		if lockErr != nil {
+			err = &Error{Category: ErrorCategoryConflict, Code: ErrorCodeDaemonRestartPreflight, Message: "daemon 锁被占用或无法安全检查，已拒绝启动后台服务", Err: lockErr}
+			return result, daemonRestartFailure(DaemonRestartPhasePreflight, result, err, false, nil)
+		}
+		result.PreviousCoreState = domain.CoreStateStopped
+		result.CoreState = domain.CoreStateStopped
+		emitDaemonRestartProgress(progress, DaemonRestartPhaseRestartDaemon, "启动受管 daemon 后台服务")
+		_, err = s.Controller.Start(operationCtx)
+	} else {
+		var current DaemonStatus
+		current, err = s.Client.Status(operationCtx)
+		if err != nil {
+			return result, daemonRestartFailure(DaemonRestartPhasePreflight, result, err, false, nil)
+		}
+		previous = &current
+		result = restartResultFromStatus(current)
 
-	stopped, err := s.Client.Status(operationCtx)
+		previousState := domain.CoreState(previous.Core.State)
+		if err := previousState.Validate(); err != nil {
+			appErr := &Error{Category: ErrorCategoryConflict, Code: ErrorCodeDaemonRestartPreflight, Message: "Core 状态不可识别，已拒绝组合重启", Err: err}
+			return result, daemonRestartFailure(DaemonRestartPhasePreflight, result, appErr, false, nil)
+		}
+		if previousState == domain.CoreStateStarting || previousState == domain.CoreStateStopping {
+			appErr := &Error{Category: ErrorCategoryConflict, Code: ErrorCodeDaemonRestartCoreBusy, Message: "Core 正在切换状态，请稍后重试"}
+			return result, daemonRestartFailure(DaemonRestartPhasePreflight, result, appErr, false, nil)
+		}
+		needsStop := previousState != domain.CoreStateStopped
+		profileID = previous.Core.ProfileID
+		sideEffects := false
+
+		if needsStop {
+			emitDaemonRestartProgress(progress, DaemonRestartPhaseStopCore, "停止 Core 并复核状态")
+			sideEffects = true
+			if err := s.Core.CoreAction(operationCtx, profileID, "stop"); err != nil {
+				return s.failAndRecover(operationCtx, progress, DaemonRestartPhaseStopCore, result, profileID, sideEffects, err)
+			}
+		}
+
+		var stopped DaemonStatus
+		stopped, err = s.Client.Status(operationCtx)
+		if err != nil {
+			return s.failAndRecover(operationCtx, progress, DaemonRestartPhaseStopCore, result, profileID, sideEffects, err)
+		}
+		result.CoreState = domain.CoreState(stopped.Core.State)
+		if !sameDaemon(*previous, stopped) {
+			err = &Error{Category: ErrorCategoryConflict, Code: ErrorCodeConflict, Message: "预检期间 daemon 已发生变化，已拒绝继续重启"}
+			return s.failAndRecover(operationCtx, progress, DaemonRestartPhaseStopCore, result, profileID, sideEffects, err)
+		}
+		if result.CoreState != domain.CoreStateStopped {
+			err = &Error{Category: ErrorCategoryConflict, Code: ErrorCodeDaemonRestartCoreBusy, Message: "Core 未稳定停止，已拒绝重启 daemon"}
+			return s.failAndRecover(operationCtx, progress, DaemonRestartPhaseStopCore, result, profileID, sideEffects, err)
+		}
+
+		emitDaemonRestartProgress(progress, DaemonRestartPhaseRestartDaemon, "重启受管 daemon 后台服务")
+		_, err = s.Controller.Restart(operationCtx)
+	}
 	if err != nil {
-		return s.failAndRecover(operationCtx, progress, DaemonRestartPhaseStopCore, result, profileID, targetRunning, sideEffects, err)
-	}
-	result.CoreState = domain.CoreState(stopped.Core.State)
-	if !sameDaemon(previous, stopped) {
-		err = &Error{Category: ErrorCategoryConflict, Code: ErrorCodeConflict, Message: "预检期间 daemon 已发生变化，已拒绝继续重启"}
-		return s.failAndRecover(operationCtx, progress, DaemonRestartPhaseStopCore, result, profileID, targetRunning, sideEffects, err)
-	}
-	if result.CoreState != domain.CoreStateStopped {
-		err = &Error{Category: ErrorCategoryConflict, Code: ErrorCodeDaemonRestartCoreBusy, Message: "Core 未稳定停止，已拒绝重启 daemon"}
-		return s.failAndRecover(operationCtx, progress, DaemonRestartPhaseStopCore, result, profileID, targetRunning, sideEffects, err)
-	}
-
-	emitDaemonRestartProgress(progress, DaemonRestartPhaseRestartDaemon, "重启受管 daemon 后台服务")
-	sideEffects = true
-	if _, err := s.Controller.Restart(operationCtx); err != nil {
-		return s.failAndRecover(operationCtx, progress, DaemonRestartPhaseRestartDaemon, result, profileID, targetRunning, sideEffects, err)
+		return s.failAndRecover(operationCtx, progress, DaemonRestartPhaseRestartDaemon, result, profileID, true, err)
 	}
 
 	emitDaemonRestartProgress(progress, DaemonRestartPhaseWaitDaemon, "等待新 daemon 完成协议握手")
-	ready, err := s.waitForDaemon(operationCtx, &previous, true, s.duration(s.readyTimeout, defaultDaemonReadyTimeout))
+	ready, err := s.waitForDaemon(operationCtx, previous, previous != nil, s.duration(s.readyTimeout, defaultDaemonReadyTimeout))
 	updateRestartResult(&result, ready)
 	if err != nil {
-		return s.failAndRecover(operationCtx, progress, DaemonRestartPhaseWaitDaemon, result, profileID, targetRunning, sideEffects, err)
+		return s.failAndRecover(operationCtx, progress, DaemonRestartPhaseWaitDaemon, result, profileID, true, err)
 	}
 
-	if targetRunning {
-		emitDaemonRestartProgress(progress, DaemonRestartPhaseRestoreCore, "在新 daemon 中恢复 Core")
-		if err := s.Core.CoreAction(operationCtx, profileID, "start"); err != nil {
-			return s.failAndRecover(operationCtx, progress, DaemonRestartPhaseRestoreCore, result, profileID, targetRunning, sideEffects, err)
-		}
+	if err := s.verifyManagedDaemon(operationCtx, control.Backend, ready); err != nil {
+		return s.failAndRecover(operationCtx, progress, DaemonRestartPhaseWaitDaemon, result, profileID, true, err)
+	}
+	emitDaemonRestartProgress(progress, DaemonRestartPhaseRestoreCore, "启动 Mihomo Core")
+	if err := s.Core.CoreAction(operationCtx, profileID, "start"); err != nil {
+		return s.failAndRecover(operationCtx, progress, DaemonRestartPhaseRestoreCore, result, profileID, true, err)
 	}
 
 	emitDaemonRestartProgress(progress, DaemonRestartPhaseVerify, "验证 daemon 与 Core 最终状态")
 	finalStatus, err := s.Client.Status(operationCtx)
 	updateRestartResult(&result, finalStatus)
 	if err != nil {
-		return s.failAndRecover(operationCtx, progress, DaemonRestartPhaseVerify, result, profileID, targetRunning, sideEffects, err)
+		return s.failAndRecover(operationCtx, progress, DaemonRestartPhaseVerify, result, profileID, true, err)
 	}
 	if !sameDaemon(ready, finalStatus) {
 		err = &Error{Category: ErrorCategoryConflict, Code: ErrorCodeConflict, Message: "最终验证期间 daemon 身份再次变化"}
-		return s.failAndRecover(operationCtx, progress, DaemonRestartPhaseVerify, result, profileID, targetRunning, sideEffects, err)
+		return s.failAndRecover(operationCtx, progress, DaemonRestartPhaseVerify, result, profileID, true, err)
 	}
-	if !restartTargetReached(result.CoreState, targetRunning) {
+	if result.CoreState != domain.CoreStateRunning {
 		err = &Error{Category: ErrorCategoryUpstreamFailure, Code: ErrorCodeUpstreamFailure, Message: "Core 未达到组合重启目标状态"}
-		return s.failAndRecover(operationCtx, progress, DaemonRestartPhaseVerify, result, profileID, targetRunning, sideEffects, err)
+		return s.failAndRecover(operationCtx, progress, DaemonRestartPhaseVerify, result, profileID, true, err)
 	}
-	finalControl, err := s.Controller.Status(operationCtx)
-	if err != nil || !finalControl.Available || !finalControl.Managed || !daemonControlReady(finalControl) || !sameDaemonBackend(control, finalControl) {
-		if err == nil {
-			err = &Error{Category: ErrorCategoryDaemonUnavailable, Code: ErrorCodeDaemonUnavailable, Message: "后台服务管理器最终状态验证失败"}
-		}
-		return s.failAndRecover(operationCtx, progress, DaemonRestartPhaseVerify, result, profileID, targetRunning, sideEffects, err)
+	if err := s.verifyManagedDaemon(operationCtx, control.Backend, finalStatus); err != nil {
+		return s.failAndRecover(operationCtx, progress, DaemonRestartPhaseVerify, result, profileID, true, err)
 	}
-	result.CoreRestored = targetRunning && result.CoreState == domain.CoreStateRunning
+	result.CoreRestored = true
 	return result, nil
 }
 
-func (s *DaemonService) failAndRecover(ctx context.Context, progress DaemonRestartProgressFunc, phase DaemonRestartPhase, result DaemonRestartResult, profileID string, targetRunning, sideEffects bool, cause error) (DaemonRestartResult, error) {
+func (s *DaemonService) failAndRecover(ctx context.Context, progress DaemonRestartProgressFunc, phase DaemonRestartPhase, result DaemonRestartResult, profileID string, sideEffects bool, cause error) (DaemonRestartResult, error) {
 	result.FailurePhase = phase
 	if !sideEffects {
 		return result, daemonRestartFailure(phase, result, cause, false, nil)
@@ -187,14 +207,14 @@ func (s *DaemonService) failAndRecover(ctx context.Context, progress DaemonResta
 	result.RecoveryAttempted = true
 	recoveryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.duration(s.recoveryTimeout, defaultDaemonRecoveryTimeout))
 	defer cancel()
-	recovered, recoveryErr := s.recover(recoveryCtx, result, profileID, targetRunning)
+	recovered, recoveryErr := s.recover(recoveryCtx, result, profileID)
 	recovered.FailurePhase = phase
 	recovered.RecoveryAttempted = true
 	recovered.RecoverySucceeded = recoveryErr == nil
 	return recovered, daemonRestartFailure(phase, recovered, cause, recoveryErr == nil, recoveryErr)
 }
 
-func (s *DaemonService) recover(ctx context.Context, result DaemonRestartResult, profileID string, targetRunning bool) (DaemonRestartResult, error) {
+func (s *DaemonService) recover(ctx context.Context, result DaemonRestartResult, profileID string) (DaemonRestartResult, error) {
 	if _, err := s.Controller.Start(ctx); err != nil {
 		return result, err
 	}
@@ -204,32 +224,30 @@ func (s *DaemonService) recover(ctx context.Context, result DaemonRestartResult,
 		return result, err
 	}
 	state := domain.CoreState(status.Core.State)
-	if targetRunning && state != domain.CoreStateRunning {
+	if err := s.verifyManagedDaemon(ctx, "", status); err != nil {
+		return result, err
+	}
+	if state != domain.CoreStateRunning {
 		if err := s.Core.CoreAction(ctx, profileID, "start"); err != nil {
 			return result, err
 		}
 	}
-	if !targetRunning && state != domain.CoreStateStopped {
-		if err := s.Core.CoreAction(ctx, profileID, "stop"); err != nil {
-			return result, err
-		}
-	}
+	ready := status
 	status, err = s.Client.Status(ctx)
 	updateRestartResult(&result, status)
 	if err != nil {
 		return result, err
 	}
-	if !restartTargetReached(result.CoreState, targetRunning) {
+	if result.CoreState != domain.CoreStateRunning {
 		return result, &Error{Category: ErrorCategoryUpstreamFailure, Code: ErrorCodeUpstreamFailure, Message: "自动恢复后 Core 状态仍不符合预期"}
 	}
-	control, err := s.Controller.Status(ctx)
-	if err != nil {
+	if !sameDaemon(ready, status) {
+		return result, &Error{Category: ErrorCategoryConflict, Code: ErrorCodeConflict, Message: "自动恢复时 daemon 身份发生变化"}
+	}
+	if err := s.verifyManagedDaemon(ctx, "", status); err != nil {
 		return result, err
 	}
-	if !control.Available || !control.Managed || !daemonControlReady(control) {
-		return result, &Error{Category: ErrorCategoryDaemonUnavailable, Code: ErrorCodeDaemonUnavailable, Message: "自动恢复后后台服务状态仍不完整"}
-	}
-	result.CoreRestored = targetRunning && result.CoreState == domain.CoreStateRunning
+	result.CoreRestored = true
 	return result, nil
 }
 
@@ -242,8 +260,15 @@ func daemonControlReady(control DaemonControlResult) bool {
 	}
 }
 
-func sameDaemonBackend(left, right DaemonControlResult) bool {
-	return left.Backend != "" && left.Backend == right.Backend
+func (s *DaemonService) verifyManagedDaemon(ctx context.Context, backend string, status DaemonStatus) error {
+	control, err := s.Controller.Status(ctx)
+	if err != nil {
+		return err
+	}
+	if status.State != "running" || status.PID <= 0 || status.StartedAt.IsZero() || !control.Available || !control.Installed || !control.Managed || !daemonControlReady(control) || (backend != "" && backend != control.Backend) {
+		return &Error{Category: ErrorCategoryDaemonUnavailable, Code: ErrorCodeDaemonUnavailable, Message: "受管 daemon 未就绪或身份无效"}
+	}
+	return nil
 }
 
 func (s *DaemonService) waitForDaemon(ctx context.Context, previous *DaemonStatus, requireChanged bool, timeout time.Duration) (DaemonStatus, error) {
@@ -291,13 +316,6 @@ func daemonIdentityChanged(previous, current DaemonStatus) bool {
 
 func sameDaemon(left, right DaemonStatus) bool {
 	return left.PID != 0 && left.PID == right.PID && left.StartedAt.Equal(right.StartedAt)
-}
-
-func restartTargetReached(state domain.CoreState, targetRunning bool) bool {
-	if targetRunning {
-		return state == domain.CoreStateRunning
-	}
-	return state == domain.CoreStateStopped
 }
 
 func retryableDaemonError(err error) bool {
@@ -360,9 +378,9 @@ func daemonRestartFailure(phase DaemonRestartPhase, result DaemonRestartResult, 
 	appErr.Details = details
 	phaseName := daemonRestartPhaseName(phase)
 	if recovered {
-		appErr.Message = fmt.Sprintf("组合重启在%s阶段失败，服务已恢复；请执行 mm daemon status 和 mm core status 复核", phaseName)
+		appErr.Message = fmt.Sprintf("组合重启在%s阶段失败（%s），服务已恢复；请执行 mm daemon status 和 mm core status 复核", phaseName, appErr.Message)
 	} else if result.RecoveryAttempted {
-		appErr.Message = fmt.Sprintf("组合重启在%s阶段失败，自动恢复未完成；请执行 mm daemon start，然后执行 mm core start", phaseName)
+		appErr.Message = fmt.Sprintf("组合重启在%s阶段失败（%s），自动恢复未完成；请执行 mm daemon start，然后执行 mm core start", phaseName, appErr.Message)
 	} else {
 		appErr.Message = fmt.Sprintf("组合重启在%s阶段失败：%s", phaseName, appErr.Message)
 	}
@@ -388,11 +406,11 @@ func daemonRestartPhaseName(phase DaemonRestartPhase) string {
 	case DaemonRestartPhaseStopCore:
 		return "停止 Core"
 	case DaemonRestartPhaseRestartDaemon:
-		return "重启 daemon"
+		return "启动或重启 daemon"
 	case DaemonRestartPhaseWaitDaemon:
 		return "等待 daemon"
 	case DaemonRestartPhaseRestoreCore:
-		return "恢复 Core"
+		return "启动 Core"
 	case DaemonRestartPhaseVerify:
 		return "最终验证"
 	case DaemonRestartPhaseRecover:

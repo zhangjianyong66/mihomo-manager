@@ -126,7 +126,7 @@ mm daemon --help
 
 安装升级只有在受管 core 明确为 `stopped` 且 stop 前复核仍为 `stopped` 时才重启 daemon；其他状态不会停止现有 daemon，新二进制在后续 daemon 重启时生效。systemd user 或 launchd GUI 登录域不可用时只保留已安装的后台配置，并提示使用 `mm daemon run`，不会切换到系统级服务或创建临时后台进程。
 
-安装新 `mm` 后如需立即加载新 daemon，可在 TUI“服务管理”中选择“重启全部”，或执行 `mm daemon restart`。该操作只接受摘要有效且处于就绪状态的 systemd user unit 或 launchd LaunchAgent：它会先停止并复核 Core，重启受管 daemon，等待新身份和协议握手成功，再按原状态恢复 Core。前台 daemon、后台服务管理器不可用或受管资产被修改时会在任何启停前拒绝；执行期间代理会短暂中断，Core 内存中的测速历史和实时连接不会保留。
+在 TUI“服务管理”中选择“重启全部”，或执行 `mm daemon restart`，会重启受管 daemon 和 Mihomo Core。已停止的服务也会启动，两者都运行后才报告成功。运行中的代理会短暂中断，Core 内存中的测速历史和实时连接会丢失。前台 daemon 不支持此操作。
 
 通过安装器设置的 `CONFIG_DIR`、`MIHOMO_BIN` 和 `MIHOMO_API_PORT` 会写入受管 systemd service 或 launchd plist 环境，并在后续未显式覆盖的 `mm daemon enable` 中保留，确保 daemon 重启后继续使用同一 legacy 配置和 core 路径。
 
