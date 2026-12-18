@@ -464,3 +464,14 @@ func TestCapabilityCLIListenerPortRejectsInvalidInputAndMapsConflict(t *testing.
 		t.Fatalf("conflict: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 	}
 }
+
+func TestNodeTestURLReset(t *testing.T) {
+	for _, input := range []string{"", "  "} {
+		fake := &fakeCapabilityAPI{testURL: "https://example.test"}
+		var stdout, stderr strings.Builder
+		code := Execute(context.Background(), Dependencies{Capabilities: fake}, []string{"node", "test-url", input, "--profile", "legacy-mihomo"}, nil, &stdout, &stderr)
+		if code != 0 || fake.testURL != "" || fake.testURLProfile != "legacy-mihomo" {
+			t.Fatalf("reset failed: exit=%d stderr=%s", code, stderr.String())
+		}
+	}
+}

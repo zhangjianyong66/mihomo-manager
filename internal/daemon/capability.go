@@ -38,6 +38,7 @@ type CapabilityStore interface {
 	ListLegacyMigrations(context.Context) ([]domain.LegacyMigration, error)
 	GetSetting(context.Context, *domain.ProfileID, string) (domain.Setting, error)
 	SetSetting(context.Context, domain.Setting) error
+	DeleteSetting(context.Context, *domain.ProfileID, string) error
 }
 
 type GroupInfo struct {

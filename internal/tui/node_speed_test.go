@@ -198,3 +198,43 @@ func TestNodeListKeepsLatencyAndDownloadResultsIndependent(t *testing.T) {
 		t.Fatalf("narrow list lost a result or wrapped: %s", row)
 	}
 }
+
+func TestNodeListClearLatencyURL(t *testing.T) {
+	const configured = "https://old.example.test/path"
+	fake := &nodeSpeedTUIService{}
+	next, _ := New(fake).enterLoadedGroup(app.Group{ID: "GLOBAL", TestURL: configured, NodeIDs: []domain.NodeID{"a", "b"}})
+	model := next.(Model)
+	model.actionIndex = 1
+	press := func(key tea.KeyMsg) tea.Cmd {
+		next, cmd := model.Update(key)
+		model = next.(Model)
+		return cmd
+	}
+	edit := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("u")}
+	press(edit)
+	press(tea.KeyMsg{Type: tea.KeyCtrlU})
+	if model.nodeTestURLInput.Value() != "" || !strings.Contains(model.View(), "留空恢复默认") {
+		t.Fatalf("missing reset hint after clearing: %s", model.View())
+	}
+	press(tea.KeyMsg{Type: tea.KeyEsc})
+	if model.defaultNodeTestURL() != configured || len(fake.savedURLs) != 0 {
+		t.Fatal("discarding a cleared URL reset the profile")
+	}
+	for i, input := range []string{"", "   "} {
+		press(edit)
+		model.nodeTestURLInput.SetValue(input)
+		cmd := press(tea.KeyMsg{Type: tea.KeyEnter})
+		if cmd == nil || len(fake.savedURLs) != i {
+			t.Fatal("expected deferred reset")
+		}
+		next, _ := model.Update(cmd())
+		model = next.(Model)
+		if len(fake.savedURLs) != i+1 || fake.savedURLs[i] != "" || model.defaultNodeTestURL() != domain.DefaultNodeTestURL || model.actionIndex != 1 || model.nodeTestURLInput.Focused() || model.switchTestMessage != "已恢复默认延迟 URL" || fake.testCalls != 0 {
+			t.Fatalf("unexpected reset state: %s", model.View())
+		}
+	}
+	press(edit)
+	if model.nodeTestURLInput.Value() != domain.DefaultNodeTestURL {
+		t.Fatal("reopened editor did not show the built-in URL")
+	}
+}

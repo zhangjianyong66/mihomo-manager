@@ -299,7 +299,7 @@ func newNodeCommand(deps Dependencies) *cobra.Command {
 func newNodeTestURLCommand(service app.CapabilityAPI) *cobra.Command {
 	command := &cobra.Command{
 		Use:   "test-url [URL]",
-		Short: "查看或设置档案的延迟测试 URL",
+		Short: `查看或设置档案的延迟测试 URL，传入 "" 恢复默认`,
 		Args: func(_ *cobra.Command, args []string) error {
 			if len(args) > 1 {
 				return &app.Error{Code: app.ErrorCodeInvalidArgument, Message: "最多接受一个延迟测试 URL"}
@@ -314,8 +314,10 @@ func newNodeTestURLCommand(service app.CapabilityAPI) *cobra.Command {
 		ctx := command.Context()
 		if len(args) == 1 {
 			url := strings.TrimSpace(args[0])
-			if err := validateNodeTestURL(url); err != nil {
-				return err
+			if url != "" {
+				if err := validateNodeTestURL(url); err != nil {
+					return err
+				}
 			}
 			return capabilityMutation(command, options, "node test-url", func() error {
 				return service.SetNodeTestURL(ctx, profile, url)

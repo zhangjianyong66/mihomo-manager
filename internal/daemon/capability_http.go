@@ -395,12 +395,16 @@ func (h *capabilityHandler) nodeTestURL(w http.ResponseWriter, r *http.Request) 
 	case http.MethodPut:
 		var request struct {
 			ProfileID string `json:"profileId,omitempty"`
-			URL       string `json:"url"`
+			URL       *string `json:"url"`
 		}
 		if err := ipc.DecodeJSON(w, r, &request); err != nil {
 			return
 		}
-		value, err := h.service.SetNodeTestURL(r.Context(), request.ProfileID, request.URL)
+		if request.URL == nil {
+			writeCapabilityError(w, errInvalidNodeTestURL)
+			return
+		}
+		value, err := h.service.SetNodeTestURL(r.Context(), request.ProfileID, *request.URL)
 		writeCapabilityResult(w, "NodeTestURL", value, err)
 	default:
 		requireMethod(w, r, http.MethodGet, http.MethodPut)

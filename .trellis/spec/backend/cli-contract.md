@@ -239,6 +239,7 @@ GET/PUT /v1/nodes/test-url
 - 单节点失败/超时作为节点结果继续队列；系统性 stream 错误停止并清空队列，channel 异常关闭按当前单测结束处理并继续队首下一项。
 - 单测固定走 `/v1/nodes/test-single`，不得把 `nodeId` 仅加到旧批量 body；指定 group 时在请求 `/delay` 前验证成员关系和 leaf 可测速性。
 - NDJSON event 保留 `done/total/name/delayMs`，追加 `status=success|failed` 与 RFC3339Nano `testedAt`；旧响应缺字段时按正 delay 推导 success，不伪造测试时间。
+- TUI 清空延迟 URL 后保存或执行 `mm node test-url ""` 时，客户端将纯空白也视为空。PUT 显式传入 `"url":""` 时删除该档案的 `node.test-url` 并返回内置默认地址，重复恢复成功。缺少 `url` 或传入 `null` 时拒绝写入。CLI 无参数仍为查询。
 - 延迟测试使用活动 core 的命名节点 delay API，默认目标为 `http://www.gstatic.com/generate_204`。单次目标优先于按档案保存在 settings 的默认值；一批节点共用同一目标。
 - 下载测试通过独立 mihomo 实例的专用选择器发送 HTTPS GET 到 Cloudflare `/__down`。单测取 10,000,000 字节，批测每节点取 1,000,000 字节；批内串行下载，完整收到样本后以十进制 MB/s 计算速度。
 - 事件和组内节点最近结果支持 `downloadStatus/downloadMBps/downloadTestedAt`。仅记录实际测试的指标，单项失败独立显示。daemon 内存缓存每个节点最近结果，结合 core 的延迟 history 刷新列表；测速结果不写 SQLite。

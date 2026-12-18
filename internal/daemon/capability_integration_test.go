@@ -153,6 +153,9 @@ while :; do sleep 0.01; done
 		cancel()
 		t.Fatalf("set node test URL = %+v, %v", testURL, err)
 	}
+	for id, body := range map[string]map[string]any{"missing-url": {}, "null-url": {"url": nil}} {
+		assertIPCCode(client.Do(context.Background(), http.MethodPut, "/v1/nodes/test-url", id, body, &testURL), "INVALID_REQUEST")
+	}
 	otherClient := ipc.NewClient(paths.Socket)
 	if err := otherClient.Do(context.Background(), http.MethodGet, "/v1/nodes/test-url?profileId=legacy-mihomo", "", nil, &testURL); err != nil || testURL.URL != storedTestURL {
 		cancel()
@@ -364,6 +367,24 @@ while :; do sleep 0.01; done
 	if latest == nil || !latest.TestedAt.Equal(delayAt) || latest.DownloadStatus != mihomo.NodeTestStatusFailed {
 		cancel()
 		t.Fatalf("download-only test updated the delay result: %+v", latest)
+	}
+	for _, id := range []string{"reset-url", "reset-url-again"} {
+		var reset NodeTestURLInfo
+		if err := client.Do(context.Background(), http.MethodPut, "/v1/nodes/test-url", id, map[string]string{"url": ""}, &reset); err != nil || reset.URL != domain.DefaultNodeTestURL {
+			t.Fatalf("reset URL: %+v, %v", reset, err)
+		}
+	}
+	if err := otherClient.Do(context.Background(), http.MethodGet, "/v1/groups/GLOBAL", "", nil, &group); err != nil || group.TestURL != domain.DefaultNodeTestURL {
+		t.Fatalf("group after reset: URL=%q err=%v", group.TestURL, err)
+	}
+	runNodeTest(client, "/v1/nodes/test-single", "single-after-reset", map[string]any{"groupId": "GLOBAL", "nodeId": "node-a"})
+	if lastDelayURL.Load() != domain.DefaultNodeTestURL {
+		t.Fatal("single test did not use the built-in URL")
+	}
+	lastDelayURL.Store("")
+	runNodeTest(client, "/v1/nodes/test", "batch-after-reset", map[string]any{"concurrency": 1, "limit": 1})
+	if lastDelayURL.Load() != domain.DefaultNodeTestURL {
+		t.Fatal("batch test did not use the built-in URL")
 	}
 	invalidStream, err := client.OpenStream(context.Background(), http.MethodPost, "/v1/nodes/test-single", "test-single-invalid", map[string]any{"groupId": "GLOBAL", "nodeId": "node-b"})
 	if err != nil {

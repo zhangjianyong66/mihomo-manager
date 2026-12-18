@@ -636,7 +636,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.nodeTestURL = msg.url
 		m.closeNodeTestURLInput()
-		m.switchTestMessage = "已保存档案默认延迟 URL"
+		if msg.url == "" {
+			m.switchTestMessage = "已恢复默认延迟 URL"
+		} else {
+			m.switchTestMessage = "已保存档案默认延迟 URL"
+		}
 		return m, nil
 	case nodeTestStartedMsg:
 		if msg.generation != m.switchTestGeneration || m.nodeTestMode == nodeTestIdle {

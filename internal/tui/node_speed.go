@@ -21,7 +21,7 @@ type nodeTestURLSavedMsg struct {
 
 func newNodeTestURLInput() textinput.Model {
 	input := textinput.New()
-	input.Placeholder = "输入 HTTP(S) URL"
+	input.Placeholder = "留空恢复默认"
 	input.Width = nodeTestURLInputWidth(0)
 	return input
 }
@@ -53,9 +53,11 @@ func (m Model) updateNodeTestURLInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "enter", "ctrl+s":
 		value := strings.TrimSpace(m.nodeTestURLInput.Value())
-		if err := domain.ValidateNodeTestURL(value); err != nil {
-			m.nodeTestURLError = err.Error()
-			return m, nil
+		if value != "" {
+			if err := domain.ValidateNodeTestURL(value); err != nil {
+				m.nodeTestURLError = err.Error()
+				return m, nil
+			}
 		}
 		m.nodeTestURLError = ""
 		m.busy = true
@@ -101,7 +103,7 @@ func (m *Model) nodeTestRequest(nodeID domain.NodeID) app.NodeTestRequest {
 func (m Model) renderNodeTestSettings() string {
 	var lines []string
 	if m.nodeTestURLInput.Focused() {
-		controls := "Enter 保存档案 Esc 放弃"
+		controls := "Enter 保存档案 Esc 放弃 | 留空恢复默认"
 		if m.width > 0 && lipgloss.Width(controls) > m.width-2 {
 			controls = "Enter 保存 Esc 放弃"
 		}

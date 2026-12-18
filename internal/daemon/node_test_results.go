@@ -55,12 +55,19 @@ func (s *CapabilityService) NodeTestURL(ctx context.Context, profileID string) (
 }
 
 func (s *CapabilityService) SetNodeTestURL(ctx context.Context, profileID, value string) (NodeTestURLInfo, error) {
-	if err := domain.ValidateNodeTestURL(value); err != nil {
+	if value != "" && domain.ValidateNodeTestURL(value) != nil {
 		return NodeTestURLInfo{}, errInvalidNodeTestURL
 	}
 	profile, _, err := s.profile(ctx, profileID)
 	if err != nil {
 		return NodeTestURLInfo{}, err
+	}
+	if value == "" {
+		err := s.store.DeleteSetting(ctx, &profile.ID, nodeTestURLSetting)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return NodeTestURLInfo{}, err
+		}
+		return NodeTestURLInfo{URL: domain.DefaultNodeTestURL}, nil
 	}
 	data, err := json.Marshal(value)
 	if err != nil {
